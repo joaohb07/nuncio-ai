@@ -1,0 +1,26 @@
+# Environments & Secrets
+.env
+.env.*
+!.env.example
+
+# Python & Scraper
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+npm-debug.log*
+
+# Server Data, Corpus, Vector DB & Model Weights (nunca subir ao Git)
+data/*
+!data/.gitkeep
+!data/corpus/
+data/corpus/*
+!data/corpus/**/.gitkeep
+
+# OS
+.DS_Store
