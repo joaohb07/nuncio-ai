@@ -1,16 +1,21 @@
 from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from typing import AsyncIterator
+
 import httpx
 import jwt
 from bson import ObjectId
+from bson.errors import InvalidId
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 from pwdlib import PasswordHash
 from pydantic import BaseModel
 from qdrant_client import AsyncQdrantClient
+
 from app.config import (
+    CORPUS_DIR,
     JWT_SECRET,
     MONGO_DB,
     MONGO_URI,
@@ -33,7 +38,7 @@ SYSTEM_PROMPT = (
     "nem mistures afirmações de um documento com as de outro. "
     "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente. "
     "Ao traduzir excertos em inglês, usa: matter=matéria, form=forma, baptism=batismo "
-    "(\"Eu te batizo...\"), Council of Trent=Concílio de Trento."
+    '("Eu te batizo..."), Council of Trent=Concílio de Trento.'
 )
 
 TRANSLATE_PROMPT = (
@@ -45,6 +50,7 @@ app = FastAPI(title="Nuncio AI API")
 mongo = AsyncIOMotorClient(MONGO_URI)[MONGO_DB]
 qdrant = AsyncQdrantClient(url=QDRANT_URL)
 pwd = PasswordHash.recommended()
+_corpus_cache: dict[str, tuple[tuple[int, int], dict]] = {}
 
 
 class AuthIn(BaseModel):
@@ -56,6 +62,13 @@ class ChatIn(BaseModel):
     chat_id: str | None = None
     message: str
     top_k: int = MAX_CONTEXT_CHUNKS
+
+
+def parse_oid(value: str) -> ObjectId:
+    try:
+        return ObjectId(value)
+    except InvalidId as exc:
+        raise HTTPException(400, "Invalid chat_id") from exc
 
 
 def make_token(user_id: str, email: str) -> str:
@@ -113,6 +126,44 @@ def select_hits(raw_hits: list, limit: int) -> list:
     return picked
 
 
+def summarize_corpus_file(path: Path) -> dict:
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    cached = _corpus_cache.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    raw_content = doc.get("content") if isinstance(doc.get("content"), list) else []
+    texts = [
+        str(item.get("text", "")).strip() if isinstance(item, dict) else str(item).strip()
+        for item in raw_content
+    ]
+    texts = [t for t in texts if t]
+    chars_total = sum(len(t) for t in texts)
+    avg_chars = round(chars_total / len(texts), 1) if texts else 0.0
+    long_blocks = sum(1 for t in texts if len(t) >= 120)
+    healthy = len(texts) >= 3 and chars_total >= 1500 and (avg_chars >= 95 or long_blocks >= 3)
+
+    item = {
+        "category": path.parent.name,
+        "file": path.name,
+        "title": doc.get("title") or path.stem,
+        "author": doc.get("author") or "",
+        "year": doc.get("year"),
+        "language": doc.get("language") or "en",
+        "source_url": doc.get("source_url") or "",
+        "paragraphs": len(texts),
+        "chars_total": chars_total,
+        "avg_chars": avg_chars,
+        "healthy": healthy,
+        "preview": texts[:3],
+    }
+    _corpus_cache[key] = (sig, item)
+    return item
+
+
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok", "model": OLLAMA_CHAT_MODEL}
@@ -136,6 +187,21 @@ async def login(body: AuthIn) -> dict:
     return {"token": make_token(str(user["_id"]), email)}
 
 
+@app.get("/corpus")
+async def list_corpus(refresh: bool = False, user: dict = Depends(current_user)) -> dict:
+    if refresh:
+        _corpus_cache.clear()
+    root = Path(CORPUS_DIR)
+    files = sorted(root.rglob("*.json")) if root.exists() else []
+    active_keys = {str(p) for p in files}
+    for stale in list(_corpus_cache):
+        if stale not in active_keys:
+            del _corpus_cache[stale]
+
+    items = [summarize_corpus_file(p) for p in files]
+    return {"total": len(items), "items": items}
+
+
 @app.get("/chats")
 async def list_chats(user: dict = Depends(current_user)) -> list[dict]:
     cursor = mongo.chats.find({"user_id": user["sub"]}, {"messages": 0}).sort("updated_at", -1)
@@ -144,17 +210,33 @@ async def list_chats(user: dict = Depends(current_user)) -> list[dict]:
 
 @app.get("/chats/{chat_id}")
 async def get_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
-    chat = await mongo.chats.find_one({"_id": ObjectId(chat_id), "user_id": user["sub"]})
+    cid = parse_oid(chat_id)
+    chat = await mongo.chats.find_one({"_id": cid, "user_id": user["sub"]})
     if not chat:
         raise HTTPException(404, "Chat not found")
     return {"id": str(chat["_id"]), "title": chat["title"], "messages": chat["messages"]}
+
+
+@app.delete("/chats/{chat_id}")
+async def delete_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
+    cid = parse_oid(chat_id)
+    res = await mongo.chats.delete_one({"_id": cid, "user_id": user["sub"]})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Chat not found")
+    return {"deleted": True, "id": chat_id}
+
+
+@app.delete("/chats")
+async def delete_all_chats(user: dict = Depends(current_user)) -> dict:
+    res = await mongo.chats.delete_many({"user_id": user["sub"]})
+    return {"deleted": res.deleted_count}
 
 
 @app.post("/chat/stream")
 async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> StreamingResponse:
     now = datetime.now(timezone.utc)
     if body.chat_id:
-        cid = ObjectId(body.chat_id)
+        cid = parse_oid(body.chat_id)
         if not await mongo.chats.find_one({"_id": cid, "user_id": user["sub"]}):
             raise HTTPException(404, "Chat not found")
     else:
@@ -168,7 +250,10 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
 
     async with httpx.AsyncClient(timeout=120.0) as http:
         search_query = await to_search_query(http, body.message)
-        emb = await http.post(f"{OLLAMA_URL}/api/embed", json={"model": OLLAMA_EMBED_MODEL, "input": [search_query]})
+        emb = await http.post(
+            f"{OLLAMA_URL}/api/embed",
+            json={"model": OLLAMA_EMBED_MODEL, "input": [search_query]},
+        )
         emb.raise_for_status()
         vec = emb.json()["embeddings"][0]
 
@@ -183,7 +268,13 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
     hits = select_hits(raw_hits, target_k)
 
     sources = [
-        {"title": h.payload["title"], "category": h.payload["category"], "file": h.payload["file"], "score": round(h.score, 4)}
+        {
+            "title": h.payload["title"],
+            "category": h.payload["category"],
+            "file": h.payload["file"],
+            "score": round(h.score, 4),
+            "text": h.payload["text"],
+        }
         for h in hits
     ]
     context = "\n\n---\n\n".join(
