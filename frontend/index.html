@@ -1,170 +1,112 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="pt">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Nuncio AI</title>
-  <style>
-    :root { color-scheme: dark; --bg: #121212; --panel: #1c1c1c; --line: #2e2e2e; --fg: #ececec; --muted: #9a9a9a; --acc: #c9a25e; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--fg); height: 100dvh; display: flex; }
-    aside { width: 250px; background: var(--panel); border-right: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-    main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-    #log { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
-    .msg { max-width: 780px; padding: 12px 14px; border-radius: 8px; white-space: pre-wrap; line-height: 1.5; }
-    .user { align-self: flex-end; background: #262626; }
-    .assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
-    .sources { margin-top: 8px; font-size: 12px; color: var(--muted); }
-    form#composer { display: flex; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
-    input, textarea, button { font: inherit; color: var(--fg); background: #222; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
-    textarea { flex: 1; resize: none; height: 44px; }
-    button { cursor: pointer; }
-    button.primary { background: var(--acc); color: #111; border-color: var(--acc); font-weight: 600; }
-    .chat-btn { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #auth { position: fixed; inset: 0; background: rgba(0,0,0,.8); display: grid; place-items: center; }
-    #auth form { width: 320px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: flex; flex-direction: column; gap: 10px; }
-    .hidden { display: none !important; }
-  </style>
+  <link rel="stylesheet" href="css/style.css" />
 </head>
 <body>
-  <aside>
-    <strong>Nuncio AI</strong>
-    <button id="new-chat" class="primary">+ Nova conversa</button>
-    <div id="chat-list" style="display:flex;flex-direction:column;gap:6px;overflow-y:auto;flex:1"></div>
-    <button id="logout">Sair</button>
-  </aside>
+  <section id="view-login" class="auth-shell hidden">
+    <div class="auth-card">
+      <div class="auth-eyebrow">ARQUIVO DOUTRINÁRIO · RAG</div>
+      <h1>Nuncio AI</h1>
+      <p class="auth-sub">Pesquisa sobre concílios, magistério papal, patrística e catecismos.</p>
 
-  <main>
-    <div id="log"></div>
-    <form id="composer">
-      <textarea id="prompt" placeholder="Pergunta sobre concílios, encíclicas, catecismos..." required></textarea>
-      <button class="primary" type="submit">Enviar</button>
-    </form>
-  </main>
-
-  <div id="auth">
-    <form id="auth-form">
-      <strong>Entrar no Nuncio AI</strong>
-      <input id="email" type="email" placeholder="email" required />
-      <input id="password" type="password" placeholder="senha" required />
-      <div style="display:flex;gap:8px">
-        <button class="primary" type="submit" data-mode="login" style="flex:1">Entrar</button>
-        <button type="submit" data-mode="register" style="flex:1">Criar conta</button>
+      <div class="auth-tabs" role="tablist">
+        <button type="button" class="auth-tab active" data-mode="login">Entrar</button>
+        <button type="button" class="auth-tab" data-mode="register">Criar conta</button>
       </div>
-      <small id="auth-err" style="color:#ff8f8f"></small>
-    </form>
+
+      <div id="auth-error" class="banner banner-error hidden"></div>
+
+      <form id="auth-form" class="auth-form">
+        <label class="field">
+          <span>Email</span>
+          <input id="auth-email" type="email" autocomplete="email" required placeholder="nome@exemplo.com" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="auth-password" type="password" autocomplete="current-password" minlength="6" required placeholder="••••••••" />
+        </label>
+        <button id="auth-submit" type="submit" class="btn btn-accent btn-block">Entrar</button>
+      </form>
+    </div>
+  </section>
+
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-title">Nuncio AI</span>
+        <span class="brand-badge">RAG</span>
+      </div>
+
+      <nav class="nav-views" aria-label="Navegação">
+        <a href="#/chat" class="nav-link" data-route="chat">Conversas</a>
+        <a href="#/corpus" class="nav-link" data-route="corpus">Corpus</a>
+      </nav>
+
+      <button id="new-chat" type="button" class="btn btn-accent btn-block">+ Nova conversa</button>
+
+      <div id="chat-list" class="chat-list"></div>
+
+      <div class="sidebar-footer">
+        <button id="clear-history" type="button" class="btn btn-danger-ghost btn-block">Apagar histórico</button>
+        <button id="logout" type="button" class="btn btn-ghost btn-block">Sair</button>
+      </div>
+    </aside>
+
+    <main id="view-chat" class="workspace hidden">
+      <div id="log" class="chat-log"></div>
+
+      <form id="chat-form" class="composer">
+        <textarea id="prompt" rows="1" placeholder="Pergunta sobre concílios, encíclicas, catecismos..."></textarea>
+        <button id="send-btn" type="submit" class="btn btn-accent">Enviar</button>
+      </form>
+    </main>
+
+    <main id="view-corpus" class="corpus-view hidden">
+      <header class="corpus-header">
+        <div>
+          <h2>Corpus indexado</h2>
+          <p id="corpus-summary" class="muted">A carregar…</p>
+        </div>
+        <button id="corpus-refresh" type="button" class="btn btn-ghost">Atualizar</button>
+      </header>
+
+      <div class="corpus-controls">
+        <input id="corpus-search" type="search" placeholder="Filtrar por título, autor ou ficheiro…" />
+        <select id="corpus-category" aria-label="Categoria">
+          <option value="">Todas as categorias</option>
+        </select>
+        <label class="check-inline">
+          <input id="corpus-only-issues" type="checkbox" />
+          <span>Só alertas</span>
+        </label>
+      </div>
+
+      <div class="corpus-split">
+        <div id="corpus-items" class="corpus-items"></div>
+        <aside id="corpus-detail" class="corpus-detail">
+          <p class="muted">Seleciona um documento para ver metadados e amostra.</p>
+        </aside>
+      </div>
+    </main>
   </div>
 
-  <script>
-    let token = localStorage.getItem('nuncio_token') || '';
-    let chatId = null;
-    const $ = (s) => document.querySelector(s);
+  <div id="excerpt-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="excerpt-title">
+    <div class="modal-card">
+      <header class="modal-header">
+        <div>
+          <h3 id="excerpt-title">Excerto</h3>
+          <p id="excerpt-meta" class="muted"></p>
+        </div>
+        <button id="excerpt-close" type="button" class="btn btn-ghost btn-sm">Fechar</button>
+      </header>
+      <div id="excerpt-body" class="modal-body"></div>
+    </div>
+  </div>
 
-    const api = (path, opts = {}) => fetch(`api${path}`, {
-      ...opts,
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(opts.headers || {}) },
-    });
-
-    function addMsg(role, text = '', sources = []) {
-      const div = document.createElement('div');
-      div.className = `msg ${role}`;
-      const body = document.createElement('div');
-      body.textContent = text;
-      const src = document.createElement('div');
-      src.className = 'sources';
-      div.append(body, src);
-      setSources(src, sources);
-      $('#log').append(div);
-      $('#log').scrollTop = $('#log').scrollHeight;
-      return { body, src };
-    }
-
-    function setSources(el, sources) {
-      el.textContent = sources?.length
-        ? 'Fontes: ' + sources.map((s) => `${s.title} (${s.category}, ${s.score})`).join(' · ')
-        : '';
-    }
-
-    async function loadChats() {
-      const r = await api('/chats');
-      if (r.status === 401) return showAuth();
-      const chats = await r.json();
-      const list = $('#chat-list');
-      list.innerHTML = '';
-      for (const c of chats) {
-        const b = document.createElement('button');
-        b.className = 'chat-btn';
-        b.textContent = c.title;
-        b.onclick = () => openChat(c.id);
-        list.append(b);
-      }
-    }
-
-    async function openChat(id) {
-      const r = await api(`/chats/${id}`);
-      if (!r.ok) return;
-      const chat = await r.json();
-      chatId = chat.id;
-      $('#log').innerHTML = '';
-      for (const m of chat.messages) addMsg(m.role, m.content, m.sources);
-    }
-
-    function showAuth() {
-      token = '';
-      localStorage.removeItem('nuncio_token');
-      $('#auth').classList.remove('hidden');
-    }
-
-    $('#auth-form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const mode = e.submitter?.dataset.mode || 'login';
-      $('#auth-err').textContent = '';
-      const r = await api(`/auth/${mode}`, {
-        method: 'POST',
-        body: JSON.stringify({ email: $('#email').value, password: $('#password').value }),
-      });
-      const data = await r.json();
-      if (!r.ok) return ($('#auth-err').textContent = data.detail || 'Erro');
-      token = data.token;
-      localStorage.setItem('nuncio_token', token);
-      $('#auth').classList.add('hidden');
-      loadChats();
-    });
-
-    $('#new-chat').onclick = () => { chatId = null; $('#log').innerHTML = ''; };
-    $('#logout').onclick = showAuth;
-
-    $('#composer').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const message = $('#prompt').value.trim();
-      if (!message) return;
-      $('#prompt').value = '';
-      addMsg('user', message);
-      const out = addMsg('assistant');
-
-      const r = await api('/chat/stream', { method: 'POST', body: JSON.stringify({ chat_id: chatId, message }) });
-      if (!r.ok) return (out.body.textContent = `Erro ${r.status}`);
-
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop();
-        for (const part of parts) {
-          if (!part.startsWith('data: ')) continue;
-          const ev = JSON.parse(part.slice(6));
-          if (ev.type === 'meta') { chatId = ev.chat_id; setSources(out.src, ev.sources); }
-          if (ev.type === 'token') { out.body.textContent += ev.text; $('#log').scrollTop = $('#log').scrollHeight; }
-        }
-      }
-      loadChats();
-    });
-
-    if (token) { $('#auth').classList.add('hidden'); loadChats(); }
-  </script>
+  <script src="js/app.js"></script>
 </body>
 </html>
