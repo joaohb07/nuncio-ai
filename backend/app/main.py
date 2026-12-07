@@ -31,15 +31,66 @@ from app.config import (
 
 MIN_SCORE = 0.55
 MAX_PER_FILE = 2
-MAX_PER_FILE_MATCHED = 5
+MAX_PER_FILE_MATCHED = 6
 MAX_CONTEXT_CHUNKS = 6
 NO_CONTEXT_REPLY = "O corpus indexado não traz base suficiente para responder a essa pergunta."
+
+AUTHOR_LABELS = {
+    "pius12": "Pio XII",
+    "pius11": "Pio XI",
+    "ben15": "Bento XV",
+    "pius10": "Pio X",
+    "leo13": "Leão XIII",
+    "pius09": "Pio IX",
+    "greg16": "Gregório XVI",
+    "pius08": "Pio VIII",
+    "leo12": "Leão XII",
+    "pius07": "Pio VII",
+    "pius06": "Pio VI",
+    "clem14": "Clemente XIV",
+    "clem13": "Clemente XIII",
+    "ben14": "Bento XIV",
+}
+
+AUTHOR_ALIASES = {
+    "pio xii": "Pio XII",
+    "pio 12": "Pio XII",
+    "pio xi": "Pio XI",
+    "pio 11": "Pio XI",
+    "bento xv": "Bento XV",
+    "bento 15": "Bento XV",
+    "pio x": "Pio X",
+    "pio 10": "Pio X",
+    "leao xiii": "Leão XIII",
+    "leao 13": "Leão XIII",
+    "pio ix": "Pio IX",
+    "pio 9": "Pio IX",
+    "gregorio xvi": "Gregório XVI",
+    "gregorio 16": "Gregório XVI",
+    "pio viii": "Pio VIII",
+    "pio 8": "Pio VIII",
+    "leao xii": "Leão XII",
+    "leao 12": "Leão XII",
+    "pio vii": "Pio VII",
+    "pio 7": "Pio VII",
+    "pio vi": "Pio VI",
+    "pio 6": "Pio VI",
+    "clemente xiv": "Clemente XIV",
+    "clemente 14": "Clemente XIV",
+    "clemente xiii": "Clemente XIII",
+    "clemente 13": "Clemente XIII",
+    "bento xiv": "Bento XIV",
+    "bento 14": "Bento XIV",
+}
 
 SYSTEM_PROMPT = (
     "És o Nuncio AI, assistente de pesquisa sobre o corpus fornecido. "
     "Responde em português apenas com base nos excertos abaixo. "
-    "Não cites títulos, papas, sessões ou datas que não apareçam literalmente nos excertos, "
-    "nem mistures afirmações de um documento com as de outro. "
+    "Cada excerto traz no cabeçalho [categoria | título | autor | ano]. "
+    "Respeita o autor e o título de cada cabeçalho: não atribuas a um papa o documento de outro, "
+    "e se a pergunta indicar o autor errado, corrige com base no cabeçalho. "
+    "Quando um documento citar outro papa ou encíclica anterior, distingue quem escreve de quem é citado. "
+    "Não inventes datas, factos biográficos ou sessões ausentes dos excertos. "
     "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente. "
     "Ao traduzir excertos em inglês, usa: matter=matéria, form=forma, baptism=batismo "
     '("Eu te batizo..."), Council of Trent=Concílio de Trento.'
@@ -71,6 +122,13 @@ class ChatIn(BaseModel):
 def normalize_text(value: str) -> str:
     folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+
+
+def format_author(raw: str | None) -> str:
+    code = (raw or "").strip()
+    if not code:
+        return ""
+    return AUTHOR_LABELS.get(code.lower(), code)
 
 
 def parse_oid(value: str) -> ObjectId:
@@ -144,7 +202,7 @@ def summarize_corpus_file(path: Path) -> dict:
         "category": path.parent.name,
         "file": path.name,
         "title": doc.get("title") or path.stem,
-        "author": doc.get("author") or "",
+        "author": format_author(doc.get("author")),
         "year": doc.get("year"),
         "language": doc.get("language") or "en",
         "source_url": doc.get("source_url") or "",
@@ -183,6 +241,17 @@ def match_documents(message: str, items: list[dict]) -> list[tuple[str, str]]:
     return [(cat, fname) for _, cat, fname in scored[:3]]
 
 
+def match_authors(message: str) -> list[str]:
+    norm_msg = f" {normalize_text(message)} "
+    hits: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for alias, label in sorted(AUTHOR_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if f" {alias} " in norm_msg and label not in seen:
+            seen.add(label)
+            hits.append((len(alias), label))
+    return [label for _, label in hits[:2]]
+
+
 def select_hits(
     raw_hits: list,
     limit: int,
@@ -209,13 +278,13 @@ def select_hits(
     return picked
 
 
-async def retrieve_hits(vec: list[float], message: str, target_k: int) -> list:
-    matched = match_documents(message, load_corpus_items())
+async def retrieve_hits(vec: list[float], message: str, target_k: int, items: list[dict]) -> list:
+    matched_docs = match_documents(message, items)
     picked: list = []
     seen_ids: set = set()
     per_file: dict[str, int] = {}
 
-    if matched:
+    if matched_docs:
         doc_filters = [
             Filter(
                 must=[
@@ -223,7 +292,7 @@ async def retrieve_hits(vec: list[float], message: str, target_k: int) -> list:
                     FieldCondition(key="file", match=MatchValue(value=fname)),
                 ]
             )
-            for cat, fname in matched
+            for cat, fname in matched_docs
         ]
         scoped_raw = (
             await qdrant.query_points(
@@ -243,6 +312,43 @@ async def retrieve_hits(vec: list[float], message: str, target_k: int) -> list:
                 per_file=per_file,
             )
         )
+        return picked
+
+    matched_authors = match_authors(message)
+    if matched_authors:
+        author_docs = [
+            (item["category"], item["file"])
+            for item in items
+            if item["author"] in matched_authors
+        ]
+        if author_docs:
+            author_filters = [
+                Filter(
+                    must=[
+                        FieldCondition(key="category", match=MatchValue(value=cat)),
+                        FieldCondition(key="file", match=MatchValue(value=fname)),
+                    ]
+                )
+                for cat, fname in author_docs
+            ]
+            author_raw = (
+                await qdrant.query_points(
+                    collection_name=QDRANT_COLLECTION,
+                    query=vec,
+                    query_filter=Filter(should=author_filters),
+                    limit=16,
+                )
+            ).points
+            picked.extend(
+                select_hits(
+                    author_raw,
+                    target_k,
+                    per_file_cap=3,
+                    min_score=0.48,
+                    seen_ids=seen_ids,
+                    per_file=per_file,
+                )
+            )
 
     remaining = target_k - len(picked)
     if remaining > 0:
@@ -265,6 +371,18 @@ async def retrieve_hits(vec: list[float], message: str, target_k: int) -> list:
         )
 
     return picked
+
+
+def format_excerpt_header(payload: dict, meta_by_file: dict[tuple[str, str], dict]) -> str:
+    meta = meta_by_file.get((payload["category"], payload["file"]), {})
+    author = payload.get("author") or meta.get("author") or ""
+    year = payload.get("year") if payload.get("year") is not None else meta.get("year")
+    parts = [payload["category"], payload["title"]]
+    if author:
+        parts.append(f"autor: {author}")
+    if year is not None:
+        parts.append(f"ano: {year}")
+    return "[" + " | ".join(parts) + "]"
 
 
 @app.get("/health")
@@ -351,21 +469,25 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
         emb.raise_for_status()
         vec = emb.json()["embeddings"][0]
 
+    items = load_corpus_items()
+    meta_by_file = {(item["category"], item["file"]): item for item in items}
     target_k = min(max(body.top_k, 1), MAX_CONTEXT_CHUNKS)
-    hits = await retrieve_hits(vec, body.message, target_k)
+    hits = await retrieve_hits(vec, body.message, target_k, items)
 
     sources = [
         {
             "title": h.payload["title"],
             "category": h.payload["category"],
             "file": h.payload["file"],
+            "author": h.payload.get("author") or meta_by_file.get((h.payload["category"], h.payload["file"]), {}).get("author", ""),
+            "year": h.payload.get("year") if h.payload.get("year") is not None else meta_by_file.get((h.payload["category"], h.payload["file"]), {}).get("year"),
             "score": round(h.score, 4),
             "text": h.payload["text"],
         }
         for h in hits
     ]
     context = "\n\n---\n\n".join(
-        f"[{h.payload['category']} | {h.payload['title']}]\n{h.payload['text']}" for h in hits
+        f"{format_excerpt_header(h.payload, meta_by_file)}\n{h.payload['text']}" for h in hits
     )
 
     await mongo.chats.update_one(

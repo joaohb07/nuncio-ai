@@ -17,6 +17,39 @@ from qdrant_client.models import (
 
 from app.config import CORPUS_DIR, OLLAMA_EMBED_MODEL, OLLAMA_URL, QDRANT_COLLECTION, QDRANT_URL
 
+AUTHOR_LABELS = {
+    "pius12": "Pio XII",
+    "pius11": "Pio XI",
+    "ben15": "Bento XV",
+    "pius10": "Pio X",
+    "leo13": "Leão XIII",
+    "pius09": "Pio IX",
+    "greg16": "Gregório XVI",
+    "pius08": "Pio VIII",
+    "leo12": "Leão XII",
+    "pius07": "Pio VII",
+    "pius06": "Pio VI",
+    "clem14": "Clemente XIV",
+    "clem13": "Clemente XIII",
+    "ben14": "Bento XIV",
+}
+
+
+def format_author(raw: str | None) -> str:
+    code = (raw or "").strip()
+    if not code:
+        return ""
+    return AUTHOR_LABELS.get(code.lower(), code)
+
+
+def format_year(raw) -> int | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
 
 def chunk_text(text: str, max_chars: int = 1100, overlap: int = 150) -> list[str]:
     paras = [p.strip() for p in text.split("\n\n") if p.strip()]
@@ -62,6 +95,8 @@ def embed_batch(client: httpx.Client, texts: list[str]) -> list[list[float]]:
 def ensure_indexes(qdrant: QdrantClient) -> None:
     qdrant.create_payload_index(QDRANT_COLLECTION, "category", PayloadSchemaType.KEYWORD)
     qdrant.create_payload_index(QDRANT_COLLECTION, "file", PayloadSchemaType.KEYWORD)
+    qdrant.create_payload_index(QDRANT_COLLECTION, "author", PayloadSchemaType.KEYWORD)
+    qdrant.create_payload_index(QDRANT_COLLECTION, "year", PayloadSchemaType.INTEGER)
     qdrant.create_payload_index(QDRANT_COLLECTION, "chunk_index", PayloadSchemaType.INTEGER)
 
 
@@ -98,6 +133,15 @@ def indexed_files(qdrant: QdrantClient) -> set[tuple[str, str]]:
     return found
 
 
+def build_embed_header(category: str, title: str, author: str, year: int | None) -> str:
+    parts = [category, title]
+    if author:
+        parts.append(author)
+    if year is not None:
+        parts.append(str(year))
+    return "[" + " | ".join(parts) + "]"
+
+
 def main() -> None:
     qdrant = QdrantClient(url=QDRANT_URL, timeout=60.0)
     files = sorted(Path(CORPUS_DIR).rglob("*.json"))
@@ -132,23 +176,28 @@ def main() -> None:
         for path in files:
             doc = json.loads(path.read_text(encoding="utf-8"))
             category = path.parent.name
+            author = format_author(doc.get("author"))
+            year = format_year(doc.get("year"))
             active_files.add((category, path.name))
             units = extract_units(doc, path.stem)
 
             for idx, (title, text) in enumerate(units):
                 key = f"{category}/{path.name}:{idx}"
                 pid = int(hashlib.blake2b(key.encode(), digest_size=8).hexdigest(), 16)
-                batch_texts.append(f"[{category} | {title}]\n\n{text}")
-                batch_meta.append({
-                    "id": pid,
-                    "payload": {
-                        "category": category,
-                        "file": path.name,
-                        "title": title,
-                        "chunk_index": idx,
-                        "text": text,
-                    },
-                })
+                header = build_embed_header(category, title, author, year)
+                payload = {
+                    "category": category,
+                    "file": path.name,
+                    "title": title,
+                    "author": author,
+                    "chunk_index": idx,
+                    "text": text,
+                }
+                if year is not None:
+                    payload["year"] = year
+
+                batch_texts.append(f"{header}\n\n{text}")
+                batch_meta.append({"id": pid, "payload": payload})
                 total += 1
                 if len(batch_texts) >= 24:
                     flush()
