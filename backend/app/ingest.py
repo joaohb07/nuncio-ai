@@ -1,9 +1,20 @@
 import hashlib
 import json
 from pathlib import Path
+
 import httpx
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    PayloadSchemaType,
+    PointStruct,
+    Range,
+    VectorParams,
+)
+
 from app.config import CORPUS_DIR, OLLAMA_EMBED_MODEL, OLLAMA_URL, QDRANT_COLLECTION, QDRANT_URL
 
 
@@ -25,28 +36,66 @@ def chunk_text(text: str, max_chars: int = 1100, overlap: int = 150) -> list[str
 
 def extract_units(doc: dict, fallback_title: str) -> list[tuple[str, str]]:
     title = doc.get("title") or fallback_title
-    if isinstance(doc.get("paragraphs"), list):
-        joined = "\n\n".join(str(p).strip() for p in doc["paragraphs"] if str(p).strip())
-        return [(title, c) for c in chunk_text(joined)]
-    if isinstance(doc.get("content"), list):
-        parts = []
-        for item in doc["content"]:
-            if isinstance(item, dict) and str(item.get("text", "")).strip():
-                parts.append(str(item["text"]).strip())
-            elif isinstance(item, str) and item.strip():
-                parts.append(item.strip())
+    content = doc.get("content")
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text", "")).strip() if isinstance(item, dict) else str(item).strip()
+            for item in content
+        ]
+        parts = [p for p in parts if p]
         return [(title, c) for c in chunk_text("\n\n".join(parts))]
-    if isinstance(doc.get("text"), str):
-        return [(title, c) for c in chunk_text(doc["text"])]
-    if isinstance(doc.get("content"), str):
-        return [(title, c) for c in chunk_text(doc["content"])]
+    if isinstance(content, str) and content.strip():
+        return [(title, c) for c in chunk_text(content)]
     return [(title, c) for c in chunk_text(json.dumps(doc, ensure_ascii=False))]
 
 
 def embed_batch(client: httpx.Client, texts: list[str]) -> list[list[float]]:
-    r = client.post(f"{OLLAMA_URL}/api/embed", json={"model": OLLAMA_EMBED_MODEL, "input": texts}, timeout=120.0)
+    r = client.post(
+        f"{OLLAMA_URL}/api/embed",
+        json={"model": OLLAMA_EMBED_MODEL, "input": texts},
+        timeout=120.0,
+    )
     r.raise_for_status()
     return r.json()["embeddings"]
+
+
+def ensure_indexes(qdrant: QdrantClient) -> None:
+    qdrant.create_payload_index(QDRANT_COLLECTION, "category", PayloadSchemaType.KEYWORD)
+    qdrant.create_payload_index(QDRANT_COLLECTION, "file", PayloadSchemaType.KEYWORD)
+    qdrant.create_payload_index(QDRANT_COLLECTION, "chunk_index", PayloadSchemaType.INTEGER)
+
+
+def delete_stale_chunks(qdrant: QdrantClient, category: str, filename: str, keep_count: int) -> None:
+    qdrant.delete(
+        collection_name=QDRANT_COLLECTION,
+        points_selector=Filter(
+            must=[
+                FieldCondition(key="category", match=MatchValue(value=category)),
+                FieldCondition(key="file", match=MatchValue(value=filename)),
+                FieldCondition(key="chunk_index", range=Range(gte=keep_count)),
+            ]
+        ),
+    )
+
+
+def indexed_files(qdrant: QdrantClient) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    offset = None
+    while True:
+        points, offset = qdrant.scroll(
+            collection_name=QDRANT_COLLECTION,
+            limit=256,
+            offset=offset,
+            with_payload=["category", "file"],
+            with_vectors=False,
+        )
+        for p in points:
+            pl = p.payload or {}
+            if "category" in pl and "file" in pl:
+                found.add((pl["category"], pl["file"]))
+        if offset is None:
+            break
+    return found
 
 
 def main() -> None:
@@ -61,6 +110,7 @@ def main() -> None:
                 collection_name=QDRANT_COLLECTION,
                 vectors_config=VectorParams(size=len(probe), distance=Distance.COSINE),
             )
+        ensure_indexes(qdrant)
 
         batch_texts, batch_meta = [], []
 
@@ -76,11 +126,16 @@ def main() -> None:
             batch_texts.clear()
             batch_meta.clear()
 
+        active_files: set[tuple[str, str]] = set()
         total = 0
+
         for path in files:
             doc = json.loads(path.read_text(encoding="utf-8"))
             category = path.parent.name
-            for idx, (title, text) in enumerate(extract_units(doc, path.stem)):
+            active_files.add((category, path.name))
+            units = extract_units(doc, path.stem)
+
+            for idx, (title, text) in enumerate(units):
                 key = f"{category}/{path.name}:{idx}"
                 pid = int(hashlib.blake2b(key.encode(), digest_size=8).hexdigest(), 16)
                 batch_texts.append(f"[{category} | {title}]\n\n{text}")
@@ -97,7 +152,15 @@ def main() -> None:
                 total += 1
                 if len(batch_texts) >= 24:
                     flush()
-        flush()
+
+            flush()
+            delete_stale_chunks(qdrant, category, path.name, len(units))
+
+        removed = indexed_files(qdrant) - active_files
+        for category, filename in sorted(removed):
+            delete_stale_chunks(qdrant, category, filename, 0)
+            print(f"Pruned removed file: {category}/{filename}")
+
     print(f"Indexed {total} chunks into {QDRANT_COLLECTION}")
 
 
