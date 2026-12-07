@@ -1,223 +1,154 @@
-import re
 import json
+import re
 import time
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
 import requests
 from bs4 import BeautifulSoup
-from pathlib import Path
 
 BASE_CORPUS = Path(__file__).resolve().parent.parent / "data" / "corpus"
+HEADERS = {"User-Agent": "NuncioAI-CorpusBuilder/2.0 (Traditional Catholic Research Archive)"}
 
-# Curated catalog of pre-Vatican II / pre-WWI Papal and Conciliar documents (English)
-DOCUMENTS = [
-    # --- PAPAL MAGISTERIUM ---
-    {
-        "id": "leo-xiii-aeterni-patris-1879",
-        "title": "Aeterni Patris (On the Restoration of Christian Philosophy)",
-        "author": "Pope Leo XIII",
-        "year": 1879,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.vatican.va/content/leo-xiii/en/encyclicals/documents/hf_l-xiii_enc_04081879_aeterni-patris.html",
-    },
-    {
-        "id": "leo-xiii-rerum-novarum-1891",
-        "title": "Rerum Novarum (On Capital and Labor)",
-        "author": "Pope Leo XIII",
-        "year": 1891,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.vatican.va/content/leo-xiii/en/encyclicals/documents/hf_l-xiii_enc_15051891_rerum-novarum.html",
-    },
-    {
-        "id": "leo-xiii-providentissimus-deus-1893",
-        "title": "Providentissimus Deus (On the Study of Holy Scripture)",
-        "author": "Pope Leo XIII",
-        "year": 1893,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.vatican.va/content/leo-xiii/en/encyclicals/documents/hf_l-xiii_enc_18111893_providentissimus-deus.html",
-    },
-    {
-        "id": "leo-xiii-satis-cognitum-1896",
-        "title": "Satis Cognitum (On the Unity of the Church)",
-        "author": "Pope Leo XIII",
-        "year": 1896,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.vatican.va/content/leo-xiii/en/encyclicals/documents/hf_l-xiii_enc_29061896_satis-cognitum.html",
-    },
-    {
-        "id": "leo-xiii-testem-benevolentiae-1899",
-        "title": "Testem Benevolentiae Nostrae (Concerning New Opinions, Virtue, Nature and Grace)",
-        "author": "Pope Leo XIII",
-        "year": 1899,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Apostolic Letter",
-        "language": "en",
-        "url": "https://www.papalencyclicals.net/leo13/l13teste.htm",
-    },
-    {
-        "id": "pius-x-pascendi-1907",
-        "title": "Pascendi Dominici Gregis (On the Doctrines of the Modernists)",
-        "author": "Pope St. Pius X",
-        "year": 1907,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.vatican.va/content/pius-x/en/encyclicals/documents/hf_p-x_enc_19070908_pascendi-dominici-gregis.html",
-    },
-    {
-        "id": "pius-x-vehementer-nos-1906",
-        "title": "Vehementer Nos (On the French Law of Separation)",
-        "author": "Pope St. Pius X",
-        "year": 1906,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.vatican.va/content/pius-x/en/encyclicals/documents/hf_p-x_enc_11021906_vehementer-nos.html",
-    },
-    {
-        "id": "pius-x-lamentabili-sane-1907",
-        "title": "Lamentabili Sane (Syllabus Condemning the Errors of the Modernists)",
-        "author": "Pope St. Pius X",
-        "year": 1907,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Decree",
-        "language": "en",
-        "url": "https://www.papalencyclicals.net/pius10/p10lamen.htm",
-    },
-    {
-        "id": "pius-ix-quanta-cura-1864",
-        "title": "Quanta Cura & Syllabus of Errors",
-        "author": "Pope Blessed Pius IX",
-        "year": 1864,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.papalencyclicals.net/pius09/p9quanta.htm",
-    },
-    {
-        "id": "gregory-xvi-mirari-vos-1832",
-        "title": "Mirari Vos (On Liberalism and Religious Indifferentism)",
-        "author": "Pope Gregory XVI",
-        "year": 1832,
-        "era": "pre-1914",
-        "category": "02_magisterio_papal",
-        "type": "Encyclical",
-        "language": "en",
-        "url": "https://www.papalencyclicals.net/greg16/g16mirar.htm",
-    },
-    # --- ECUMENICAL COUNCILS ---
-    {
-        "id": "council-vatican-i-1870",
-        "title": "First Vatican Council (Dei Filius & Pastor Aeternus)",
-        "author": "First Ecumenical Council of the Vatican",
-        "year": 1870,
-        "era": "pre-1914",
-        "category": "01_concilios",
-        "type": "Ecumenical Council",
-        "language": "en",
-        "url": "https://www.papalencyclicals.net/councils/ecum20.htm",
-    },
-    {
-        "id": "council-trent-1563",
-        "title": "Council of Trent (Dogmatic Canons and Decrees)",
-        "author": "Ecumenical Council of Trent",
-        "year": 1563,
-        "era": "pre-1914",
-        "category": "01_concilios",
-        "type": "Ecumenical Council",
-        "language": "en",
-        "url": "https://www.papalencyclicals.net/councils/trent.htm",
-    },
+# Index pages on papalencyclicals.net (pre-Vatican II: up to Pius XII, 1958)
+INDEX_SOURCES = [
+    {"category": "01_concilios", "type": "Ecumenical Council", "url": "https://www.papalencyclicals.net/councils"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius12"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius11"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/ben15"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius10"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/leo13"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius09"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/greg16"\},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/ben14"\},
 ]
 
-HEADERS = {
-    "User-Agent": "NuncioAI-CorpusBuilder/1.0 (Traditional Catholic Research Archive)"
-}
+SKIP_PATH_PARTS = ("category", "tag", "author", "page", "wp-", "feed", "about", "contact", "search")
 
 
 def clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def extract_paragraphs(html: str) -> list[dict]:
+def slugify(value: str) -> str:
+    value = re.sub(r"[^a-zA-Z0-9]+", "-", value.lower()).strip("-")
+    return value[:90] or "document"
+
+
+def extract_year(text: str) -> int | None:
+    years = [int(y) for y in re.findall(r"\b(3\d{2}|[4-9]\d{2}|1\d{3})\b", text)]
+    valid = [y for y in years if 300 <= y <= 1958]
+    return valid[0] if valid else None
+
+
+def discover_links(index_url: str, category: str) -> list[str]:
+    resp = requests.get(index_url, headers=HEADERS, timeout=25)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "lxml")
+
+    base_prefix = urlparse(index_url).path.rstrip("/")
+    links = []
+    seen = set()
+
+    for a in soup.find_all("a", href=True):
+        full = urljoin(index_url, a["href"]).split("#")[0].rstrip("/")
+        parsed = urlparse(full)
+        if parsed.netloc != "www.papalencyclicals.net":
+            continue
+        path = parsed.path.rstrip("/")
+        if not path or path == base_prefix:
+            continue
+        if any(part in path.lower().split("/") for part in SKIP_PATH_PARTS):
+            continue
+        if category == "01_concilios":
+            if "/councils/" not in path or "ecum21" in path.lower() or "vatican-ii" in path.lower():
+                continue
+        else:
+            if not path.startswith(base_prefix + "/"):
+                continue
+        if full not in seen:
+            seen.add(full)
+            links.append(full)
+    return links
+
+
+def extract_blocks(html: str) -> tuple[str, list[dict]]:
     soup = BeautifulSoup(html, "lxml")
-    for tag in soup(["script", "style", "nav", "header", "footer", "table"]):
+    title_tag = soup.find("h1") or soup.find("title")
+    title = clean_text(title_tag.get_text(" ", strip=True)) if title_tag else "Untitled"
+
+    for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
         tag.decompose()
 
-    paragraphs = []
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    blocks = []
     idx = 1
-    for p in soup.find_all("p"):
-        txt = clean_text(p.get_text(" ", strip=True))
-        if len(txt) < 60:
+
+    for el in root.find_all(["h2", "h3", "p", "li"]):
+        txt = clean_text(el.get_text(" ", strip=True))
+        min_len = 25 if el.name in ("h2", "h3", "li") else 35
+        if len(txt) < min_len:
             continue
-        if any(
-            skip in txt.lower()
-            for skip in ["copyright ©", "libreria editrice vaticana", "all rights reserved"]
-        ):
+        low = txt.lower()
+        if any(s in low for s in ("copyright ©", "all rights reserved", "papal encyclicals online")):
             continue
-        paragraphs.append({"paragraph": idx, "text": txt})
+        blocks.append({"paragraph": idx, "text": txt})
         idx += 1
-    return paragraphs
+
+    return title, blocks
 
 
 def run():
-    print("=== Starting Magisterium & Councils Corpus Collection ===")
-    for doc in DOCUMENTS:
-        out_dir = BASE_CORPUS / doc["category"]
+    print("=== Crawling Pre-Vatican II Councils & Papal Documents ===")
+    for src in INDEX_SOURCES:
+        out_dir = BASE_CORPUS / src["category"]
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / f"{doc['id']}.json"
-
-        if out_file.exists():
-            print(f"[SKIP] Already exists: {out_file.name}")
+        print(f"\n[INDEX] {src['url']}")
+        try:
+            links = discover_links(src["url"], src["category"])
+        except Exception as e:
+            print(f"[ERROR] Index failed {src['url']}: {e}")
             continue
 
-        print(f"[FETCH] {doc['title']} ({doc['year']})...")
-        try:
-            resp = requests.get(doc["url"], headers=HEADERS, timeout=25)
-            resp.raise_for_status()
-            resp.encoding = resp.apparent_encoding or "utf-8"
-
-            paragraphs = extract_paragraphs(resp.text)
-            if not paragraphs:
-                print(f"[WARN] No valid paragraphs extracted from {doc['url']}")
+        print(f"   Found {len(links)} candidate links")
+        for url in links:
+            slug = slugify(urlparse(url).path)
+            out_file = out_dir / f"{slug}.json"
+            if out_file.exists():
                 continue
 
-            payload = {
-                "id": doc["id"],
-                "title": doc["title"],
-                "author": doc["author"],
-                "year": doc["year"],
-                "era": doc["era"],
-                "category": doc["category"],
-                "type": doc["type"],
-                "language": doc["language"],
-                "source_url": doc["url"],
-                "total_paragraphs": len(paragraphs),
-                "content": paragraphs,
-            }
+            try:
+                resp = requests.get(url, headers=HEADERS, timeout=25)
+                resp.raise_for_status()
+                resp.encoding = resp.apparent_encoding or "utf-8"
 
-            with open(out_file, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+                title, blocks = extract_blocks(resp.text)
+                if len(blocks) < 3:
+                    continue
 
-            print(f"   -> Saved: {out_file.name} ({len(paragraphs)} paragraphs)")
-            time.sleep(1.5)
-        except Exception as e:
-            print(f"[ERROR] Failed on {doc['id']}: {e}")
+                sample_head = " ".join(b["text"] for b in blocks[:5])
+                year = extract_year(f"{title} {sample_head}")
+                if year and year > 1958:
+                    continue
+
+                payload = {
+                    "id": slug,
+                    "title": title,
+                    "author": urlparse(src["url"]).path.strip("/"),
+                    "year": year,
+                    "era": "pre-1914" if (year and year <= 1914) else "pre-vatican-ii",
+                    "category": src["category"],
+                    "type": src["type"],
+                    "language": "en",
+                    "source_url": url,
+                    "total_paragraphs": len(blocks),
+                    "content": blocks,
+                }
+                out_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                print(f"   [SAVED] {out_file.name} ({len(blocks)} blocks, year={year})")
+                time.sleep(0.8)
+            except Exception as e:
+                print(f"   [ERROR] {url}: {e}")
 
 
 if __name__ == "__main__":
