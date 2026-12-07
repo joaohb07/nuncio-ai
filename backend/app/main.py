@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 from typing import AsyncIterator
+import unicodedata
 
 import httpx
 import jwt
@@ -13,6 +15,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pwdlib import PasswordHash
 from pydantic import BaseModel
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from app.config import (
     CORPUS_DIR,
@@ -28,6 +31,7 @@ from app.config import (
 
 MIN_SCORE = 0.55
 MAX_PER_FILE = 2
+MAX_PER_FILE_MATCHED = 5
 MAX_CONTEXT_CHUNKS = 6
 NO_CONTEXT_REPLY = "O corpus indexado não traz base suficiente para responder a essa pergunta."
 
@@ -62,6 +66,11 @@ class ChatIn(BaseModel):
     chat_id: str | None = None
     message: str
     top_k: int = MAX_CONTEXT_CHUNKS
+
+
+def normalize_text(value: str) -> str:
+    folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
 
 
 def parse_oid(value: str) -> ObjectId:
@@ -111,21 +120,6 @@ async def to_search_query(http: httpx.AsyncClient, message: str) -> str:
         return message
 
 
-def select_hits(raw_hits: list, limit: int) -> list:
-    picked, per_file = [], {}
-    for h in raw_hits:
-        if h.score < MIN_SCORE:
-            continue
-        fname = h.payload["file"]
-        if per_file.get(fname, 0) >= MAX_PER_FILE:
-            continue
-        per_file[fname] = per_file.get(fname, 0) + 1
-        picked.append(h)
-        if len(picked) >= limit:
-            break
-    return picked
-
-
 def summarize_corpus_file(path: Path) -> dict:
     st = path.stat()
     sig = (st.st_mtime_ns, st.st_size)
@@ -164,6 +158,115 @@ def summarize_corpus_file(path: Path) -> dict:
     return item
 
 
+def load_corpus_items(refresh: bool = False) -> list[dict]:
+    if refresh:
+        _corpus_cache.clear()
+    root = Path(CORPUS_DIR)
+    files = sorted(root.rglob("*.json")) if root.exists() else []
+    active_keys = {str(p) for p in files}
+    for stale in list(_corpus_cache):
+        if stale not in active_keys:
+            del _corpus_cache[stale]
+    return [summarize_corpus_file(p) for p in files]
+
+
+def match_documents(message: str, items: list[dict]) -> list[tuple[str, str]]:
+    norm_msg = f" {normalize_text(message)} "
+    scored: list[tuple[int, str, str]] = []
+    for item in items:
+        norm_title = normalize_text(item["title"])
+        if len(norm_title) < 6:
+            continue
+        if f" {norm_title} " in norm_msg:
+            scored.append((len(norm_title), item["category"], item["file"]))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [(cat, fname) for _, cat, fname in scored[:3]]
+
+
+def select_hits(
+    raw_hits: list,
+    limit: int,
+    *,
+    per_file_cap: int = MAX_PER_FILE,
+    min_score: float = MIN_SCORE,
+    seen_ids: set | None = None,
+    per_file: dict[str, int] | None = None,
+) -> list:
+    picked = []
+    seen = seen_ids if seen_ids is not None else set()
+    counts = per_file if per_file is not None else {}
+    for h in raw_hits:
+        if h.id in seen or h.score < min_score:
+            continue
+        fname = h.payload["file"]
+        if counts.get(fname, 0) >= per_file_cap:
+            continue
+        counts[fname] = counts.get(fname, 0) + 1
+        seen.add(h.id)
+        picked.append(h)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+async def retrieve_hits(vec: list[float], message: str, target_k: int) -> list:
+    matched = match_documents(message, load_corpus_items())
+    picked: list = []
+    seen_ids: set = set()
+    per_file: dict[str, int] = {}
+
+    if matched:
+        doc_filters = [
+            Filter(
+                must=[
+                    FieldCondition(key="category", match=MatchValue(value=cat)),
+                    FieldCondition(key="file", match=MatchValue(value=fname)),
+                ]
+            )
+            for cat, fname in matched
+        ]
+        scoped_raw = (
+            await qdrant.query_points(
+                collection_name=QDRANT_COLLECTION,
+                query=vec,
+                query_filter=Filter(should=doc_filters),
+                limit=16,
+            )
+        ).points
+        picked.extend(
+            select_hits(
+                scoped_raw,
+                target_k,
+                per_file_cap=MAX_PER_FILE_MATCHED,
+                min_score=0.45,
+                seen_ids=seen_ids,
+                per_file=per_file,
+            )
+        )
+
+    remaining = target_k - len(picked)
+    if remaining > 0:
+        open_raw = (
+            await qdrant.query_points(
+                collection_name=QDRANT_COLLECTION,
+                query=vec,
+                limit=16,
+            )
+        ).points
+        picked.extend(
+            select_hits(
+                open_raw,
+                remaining,
+                per_file_cap=MAX_PER_FILE,
+                min_score=MIN_SCORE,
+                seen_ids=seen_ids,
+                per_file=per_file,
+            )
+        )
+
+    return picked
+
+
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok", "model": OLLAMA_CHAT_MODEL}
@@ -189,16 +292,7 @@ async def login(body: AuthIn) -> dict:
 
 @app.get("/corpus")
 async def list_corpus(refresh: bool = False, user: dict = Depends(current_user)) -> dict:
-    if refresh:
-        _corpus_cache.clear()
-    root = Path(CORPUS_DIR)
-    files = sorted(root.rglob("*.json")) if root.exists() else []
-    active_keys = {str(p) for p in files}
-    for stale in list(_corpus_cache):
-        if stale not in active_keys:
-            del _corpus_cache[stale]
-
-    items = [summarize_corpus_file(p) for p in files]
+    items = load_corpus_items(refresh=refresh)
     return {"total": len(items), "items": items}
 
 
@@ -258,14 +352,7 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
         vec = emb.json()["embeddings"][0]
 
     target_k = min(max(body.top_k, 1), MAX_CONTEXT_CHUNKS)
-    raw_hits = (
-        await qdrant.query_points(
-            collection_name=QDRANT_COLLECTION,
-            query=vec,
-            limit=16,
-        )
-    ).points
-    hits = select_hits(raw_hits, target_k)
+    hits = await retrieve_hits(vec, body.message, target_k)
 
     sources = [
         {
