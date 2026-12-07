@@ -22,13 +22,23 @@ from app.config import (
 )
 
 MIN_SCORE = 0.55
+MAX_PER_FILE = 2
+MAX_CONTEXT_CHUNKS = 6
 NO_CONTEXT_REPLY = "O corpus indexado não traz base suficiente para responder a essa pergunta."
 
 SYSTEM_PROMPT = (
     "És o Nuncio AI, assistente de pesquisa sobre o corpus fornecido. "
     "Responde em português apenas com base nos excertos abaixo. "
-    "Não cites títulos, papas, sessões ou datas que não apareçam literalmente nos excertos. "
-    "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente."
+    "Não cites títulos, papas, sessões ou datas que não apareçam literalmente nos excertos, "
+    "nem mistures afirmações de um documento com as de outro. "
+    "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente. "
+    "Ao traduzir excertos em inglês, usa: matter=matéria, form=forma, baptism=batismo "
+    "(\"Eu te batizo...\"), Council of Trent=Concílio de Trento."
+)
+
+TRANSLATE_PROMPT = (
+    "Translate the search query to concise theological English for vector retrieval. "
+    "Keep proper titles and Latin terms intact. Output only the English query."
 )
 
 app = FastAPI(title="Nuncio AI API")
@@ -45,7 +55,7 @@ class AuthIn(BaseModel):
 class ChatIn(BaseModel):
     chat_id: str | None = None
     message: str
-    top_k: int = 8
+    top_k: int = MAX_CONTEXT_CHUNKS
 
 
 def make_token(user_id: str, email: str) -> str:
@@ -64,6 +74,43 @@ async def current_user(authorization: str = Header(...)) -> dict:
         return jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"])
     except jwt.PyJWTError as exc:
         raise HTTPException(401, "Invalid token") from exc
+
+
+async def to_search_query(http: httpx.AsyncClient, message: str) -> str:
+    try:
+        resp = await http.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": OLLAMA_CHAT_MODEL,
+                "messages": [
+                    {"role": "system", "content": TRANSLATE_PROMPT},
+                    {"role": "user", "content": message},
+                ],
+                "stream": False,
+                "options": {"temperature": 0.0, "num_ctx": 1024},
+            },
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        translated = resp.json().get("message", {}).get("content", "").strip()
+        return translated or message
+    except httpx.HTTPError:
+        return message
+
+
+def select_hits(raw_hits: list, limit: int) -> list:
+    picked, per_file = [], {}
+    for h in raw_hits:
+        if h.score < MIN_SCORE:
+            continue
+        fname = h.payload["file"]
+        if per_file.get(fname, 0) >= MAX_PER_FILE:
+            continue
+        per_file[fname] = per_file.get(fname, 0) + 1
+        picked.append(h)
+        if len(picked) >= limit:
+            break
+    return picked
 
 
 @app.get("/health")
@@ -120,18 +167,20 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
         cid = ins.inserted_id
 
     async with httpx.AsyncClient(timeout=120.0) as http:
-        emb = await http.post(f"{OLLAMA_URL}/api/embed", json={"model": OLLAMA_EMBED_MODEL, "input": [body.message]})
+        search_query = await to_search_query(http, body.message)
+        emb = await http.post(f"{OLLAMA_URL}/api/embed", json={"model": OLLAMA_EMBED_MODEL, "input": [search_query]})
         emb.raise_for_status()
         vec = emb.json()["embeddings"][0]
 
+    target_k = min(max(body.top_k, 1), MAX_CONTEXT_CHUNKS)
     raw_hits = (
         await qdrant.query_points(
             collection_name=QDRANT_COLLECTION,
             query=vec,
-            limit=max(body.top_k, 8),
+            limit=16,
         )
     ).points
-    hits = [h for h in raw_hits if h.score >= MIN_SCORE]
+    hits = select_hits(raw_hits, target_k)
 
     sources = [
         {"title": h.payload["title"], "category": h.payload["category"], "file": h.payload["file"], "score": round(h.score, 4)}
