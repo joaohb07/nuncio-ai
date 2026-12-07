@@ -1,12 +1,19 @@
-import json
+import re
 import time
 from pathlib import Path
 
 import requests
 
+from corpus_schema import build_document, write_document
+
 BASE_CORPUS = Path(__file__).resolve().parent.parent / "data" / "corpus"
 
-# Curated Internet Archive identifiers only (no open search noise)
+CATEGORY_TYPES = {
+    "03_patristica": "Patristic Work",
+    "04_catecismos": "Catechism",
+    "05_livros_pre_1914": "Pre-1914 Book",
+}
+
 CURATED_ITEMS = [
     {"id": "thecatechismofth00donouoft", "category": "04_catecismos", "title": "Catechism of the Council of Trent", "author": "Roman Catechism (Donovan trans.)", "year": 1829},
     {"id": "catechismexplain00spiruoft", "category": "04_catecismos", "title": "The Catechism Explained", "author": "Fr. Francis Spirago", "year": 1899},
@@ -18,14 +25,28 @@ CURATED_ITEMS = [
 ]
 
 
+def ocr_text_to_blocks(raw: str) -> list[dict]:
+    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", text)
+    blocks = []
+    for chunk in re.split(r"\n\s*\n+", text):
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        # Descarta número solto de página
+        lines = [ln for ln in lines if not re.fullmatch(r"\d{1,4}", ln)]
+        para = " ".join(lines).strip()
+        if len(para) < 40:
+            continue
+        blocks.append({"paragraph": len(blocks) + 1, "text": para})
+    return blocks
+
+
 def download_item(item: dict):
     out_dir = BASE_CORPUS / item["category"]
     out_dir.mkdir(parents=True, exist_ok=True)
     ident = item["id"]
-    out_txt = out_dir / f"{ident}.txt"
-    out_meta = out_dir / f"{ident}.meta.json"
+    out_json = out_dir / f"{ident}.json"
 
-    if out_txt.exists():
+    if out_json.exists():
         print(f"[SKIP] {ident}")
         return
 
@@ -48,24 +69,22 @@ def download_item(item: dict):
     r = requests.get(url, timeout=60)
     r.raise_for_status()
 
-    out_txt.write_text(r.text.strip(), encoding="utf-8", errors="ignore")
-    out_meta.write_text(
-        json.dumps(
-            {
-                "id": ident,
-                "title": item["title"],
-                "author": item["author"],
-                "year": item["year"],
-                "era": "pre-1914",
-                "category": item["category"],
-                "language": "en",
-                "source_url": f"https://archive.org/details/{ident}",
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    blocks = ocr_text_to_blocks(r.text)
+    payload = build_document(
+        doc_id=ident,
+        title=item["title"],
+        author=item["author"],
+        year=item["year"],
+        era="pre-1914",
+        category=item["category"],
+        doc_type=CATEGORY_TYPES[item["category"]],
+        language="en",
+        source_url=f"https://archive.org/details/{ident}",
+        blocks=blocks,
     )
+    ok, reason = write_document(out_json, payload)
+    status = "SAVED" if ok else f"REJECTED ({reason})"
+    print(f"   [{status}] {out_json.name} ({payload['total_paragraphs']} blocks)")
 
 
 def run():
