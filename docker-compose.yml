@@ -38,6 +38,24 @@ services:
     networks:
       - nuncio-net
 
+  nuncio-api:
+    build: ./backend
+    container_name: nuncio-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data/corpus:/data/corpus:ro
+    depends_on:
+      nuncio-mongo:
+        condition: service_healthy
+      nuncio-qdrant:
+        condition: service_started
+      nuncio-ollama:
+        condition: service_started
+    networks:
+      - nuncio-net
+
 networks:
   nuncio-net:
     driver: bridge

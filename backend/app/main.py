@@ -1,0 +1,168 @@
+from datetime import datetime, timedelta, timezone
+import json
+from typing import AsyncIterator
+import httpx
+import jwt
+from bson import ObjectId
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
+from motor.motor_asyncio import AsyncIOMotorClient
+from pwdlib import PasswordHash
+from pydantic import BaseModel
+from qdrant_client import AsyncQdrantClient
+from app.config import (
+    JWT_SECRET,
+    MONGO_DB,
+    MONGO_URI,
+    OLLAMA_CHAT_MODEL,
+    OLLAMA_EMBED_MODEL,
+    OLLAMA_URL,
+    QDRANT_COLLECTION,
+    QDRANT_URL,
+)
+
+SYSTEM_PROMPT = (
+    "És o Nuncio AI, assistente de pesquisa sobre o Magistério católico pré-Vaticano II, "
+    "concílios, catecismos e clássicos. Responde em português com rigor, citando título e "
+    "categoria das fontes fornecidas. Se o contexto não sustentar uma afirmação, diz isso."
+)
+
+app = FastAPI(title="Nuncio AI API")
+mongo = AsyncIOMotorClient(MONGO_URI)[MONGO_DB]
+qdrant = AsyncQdrantClient(url=QDRANT_URL)
+pwd = PasswordHash.recommended()
+
+
+class AuthIn(BaseModel):
+    email: str
+    password: str
+
+
+class ChatIn(BaseModel):
+    chat_id: str | None = None
+    message: str
+    top_k: int = 5
+
+
+def make_token(user_id: str, email: str) -> str:
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(days=7),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+
+async def current_user(authorization: str = Header(...)) -> dict:
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing Bearer token")
+    try:
+        return jwt.decode(authorization[7:], JWT_SECRET, algorithms=["HS256"])
+    except jwt.PyJWTError as exc:
+        raise HTTPException(401, "Invalid token") from exc
+
+
+@app.get("/health")
+async def health() -> dict:
+    return {"status": "ok", "model": OLLAMA_CHAT_MODEL}
+
+
+@app.post("/auth/register")
+async def register(body: AuthIn) -> dict:
+    email = body.email.strip().lower()
+    if await mongo.users.find_one({"email": email}):
+        raise HTTPException(409, "Email already registered")
+    res = await mongo.users.insert_one({"email": email, "hash": pwd.hash(body.password)})
+    return {"token": make_token(str(res.inserted_id), email)}
+
+
+@app.post("/auth/login")
+async def login(body: AuthIn) -> dict:
+    email = body.email.strip().lower()
+    user = await mongo.users.find_one({"email": email})
+    if not user or not pwd.verify(body.password, user["hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    return {"token": make_token(str(user["_id"]), email)}
+
+
+@app.get("/chats")
+async def list_chats(user: dict = Depends(current_user)) -> list[dict]:
+    cursor = mongo.chats.find({"user_id": user["sub"]}, {"messages": 0}).sort("updated_at", -1)
+    return [{"id": str(c["_id"]), "title": c["title"]} async for c in cursor]
+
+
+@app.get("/chats/{chat_id}")
+async def get_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
+    chat = await mongo.chats.find_one({"_id": ObjectId(chat_id), "user_id": user["sub"]})
+    if not chat:
+        raise HTTPException(404, "Chat not found")
+    return {"id": str(chat["_id"]), "title": chat["title"], "messages": chat["messages"]}
+
+
+@app.post("/chat/stream")
+async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> StreamingResponse:
+    now = datetime.now(timezone.utc)
+    if body.chat_id:
+        cid = ObjectId(body.chat_id)
+        if not await mongo.chats.find_one({"_id": cid, "user_id": user["sub"]}):
+            raise HTTPException(404, "Chat not found")
+    else:
+        ins = await mongo.chats.insert_one({
+            "user_id": user["sub"],
+            "title": body.message[:60],
+            "messages": [],
+            "updated_at": now,
+        })
+        cid = ins.inserted_id
+
+    async with httpx.AsyncClient(timeout=120.0) as http:
+        emb = await http.post(f"{OLLAMA_URL}/api/embed", json={"model": OLLAMA_EMBED_MODEL, "input": [body.message]})
+        emb.raise_for_status()
+        vec = emb.json()["embeddings"][0]
+
+    hits = (await qdrant.query_points(collection_name=QDRANT_COLLECTION, query=vec, limit=body.top_k)).points
+    sources = [
+        {"title": h.payload["title"], "category": h.payload["category"], "file": h.payload["file"], "score": round(h.score, 4)}
+        for h in hits
+    ]
+    context = "\n\n---\n\n".join(
+        f"[{h.payload['category']} | {h.payload['title']}]\n{h.payload['text']}" for h in hits
+    )
+
+    await mongo.chats.update_one(
+        {"_id": cid},
+        {"$push": {"messages": {"role": "user", "content": body.message}}, "$set": {"updated_at": now}},
+    )
+
+    async def generate() -> AsyncIterator[str]:
+        yield f"data: {json.dumps({'type': 'meta', 'chat_id': str(cid), 'sources': sources}, ensure_ascii=False)}\n\n"
+        full = []
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Fontes:\n{context}\n\nPergunta: {body.message}"},
+        ]
+        async with httpx.AsyncClient(timeout=None) as http:
+            async with http.stream(
+                "POST",
+                f"{OLLAMA_URL}/api/chat",
+                json={"model": OLLAMA_CHAT_MODEL, "messages": messages, "stream": True},
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    token = json.loads(line).get("message", {}).get("content", "")
+                    if token:
+                        full.append(token)
+                        yield f"data: {json.dumps({'type': 'token', 'text': token}, ensure_ascii=False)}\n\n"
+
+        await mongo.chats.update_one(
+            {"_id": cid},
+            {
+                "$push": {"messages": {"role": "assistant", "content": "".join(full), "sources": sources}},
+                "$set": {"updated_at": datetime.now(timezone.utc)},
+            },
+        )
+        yield 'data: {"type": "done"}\n\n'
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
