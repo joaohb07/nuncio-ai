@@ -56,6 +56,18 @@ services:
     networks:
       - nuncio-net
 
+  nuncio-web:
+    build: ./frontend
+    container_name: nuncio-web
+    restart: unless-stopped
+    depends_on:
+      - nuncio-api
+    networks:
+      - nuncio-net
+      - global-proxy
+
 networks:
   nuncio-net:
     driver: bridge
+  global-proxy:
+    external: true
