@@ -28,6 +28,14 @@ def extract_units(doc: dict, fallback_title: str) -> list[tuple[str, str]]:
     if isinstance(doc.get("paragraphs"), list):
         joined = "\n\n".join(str(p).strip() for p in doc["paragraphs"] if str(p).strip())
         return [(title, c) for c in chunk_text(joined)]
+    if isinstance(doc.get("content"), list):
+        parts = []
+        for item in doc["content"]:
+            if isinstance(item, dict) and str(item.get("text", "")).strip():
+                parts.append(str(item["text"]).strip())
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        return [(title, c) for c in chunk_text("\n\n".join(parts))]
     if isinstance(doc.get("text"), str):
         return [(title, c) for c in chunk_text(doc["text"])]
     if isinstance(doc.get("content"), str):
@@ -75,7 +83,7 @@ def main() -> None:
             for idx, (title, text) in enumerate(extract_units(doc, path.stem)):
                 key = f"{category}/{path.name}:{idx}"
                 pid = int(hashlib.blake2b(key.encode(), digest_size=8).hexdigest(), 16)
-                batch_texts.append(text)
+                batch_texts.append(f"[{category} | {title}]\n\n{text}")
                 batch_meta.append({
                     "id": pid,
                     "payload": {

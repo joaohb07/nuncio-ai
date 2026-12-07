@@ -21,10 +21,14 @@ from app.config import (
     QDRANT_URL,
 )
 
+MIN_SCORE = 0.55
+NO_CONTEXT_REPLY = "O corpus indexado não traz base suficiente para responder a essa pergunta."
+
 SYSTEM_PROMPT = (
-    "És o Nuncio AI, assistente de pesquisa sobre o Magistério católico pré-Vaticano II, "
-    "concílios, catecismos e clássicos. Responde em português com rigor, citando título e "
-    "categoria das fontes fornecidas. Se o contexto não sustentar uma afirmação, diz isso."
+    "És o Nuncio AI, assistente de pesquisa sobre o corpus fornecido. "
+    "Responde em português apenas com base nos excertos abaixo. "
+    "Não cites títulos, papas, sessões ou datas que não apareçam literalmente nos excertos. "
+    "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente."
 )
 
 app = FastAPI(title="Nuncio AI API")
@@ -41,7 +45,7 @@ class AuthIn(BaseModel):
 class ChatIn(BaseModel):
     chat_id: str | None = None
     message: str
-    top_k: int = 5
+    top_k: int = 8
 
 
 def make_token(user_id: str, email: str) -> str:
@@ -120,7 +124,15 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
         emb.raise_for_status()
         vec = emb.json()["embeddings"][0]
 
-    hits = (await qdrant.query_points(collection_name=QDRANT_COLLECTION, query=vec, limit=body.top_k)).points
+    raw_hits = (
+        await qdrant.query_points(
+            collection_name=QDRANT_COLLECTION,
+            query=vec,
+            limit=max(body.top_k, 8),
+        )
+    ).points
+    hits = [h for h in raw_hits if h.score >= MIN_SCORE]
+
     sources = [
         {"title": h.payload["title"], "category": h.payload["category"], "file": h.payload["file"], "score": round(h.score, 4)}
         for h in hits
@@ -136,6 +148,19 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
 
     async def generate() -> AsyncIterator[str]:
         yield f"data: {json.dumps({'type': 'meta', 'chat_id': str(cid), 'sources': sources}, ensure_ascii=False)}\n\n"
+
+        if not hits:
+            yield f"data: {json.dumps({'type': 'token', 'text': NO_CONTEXT_REPLY}, ensure_ascii=False)}\n\n"
+            await mongo.chats.update_one(
+                {"_id": cid},
+                {
+                    "$push": {"messages": {"role": "assistant", "content": NO_CONTEXT_REPLY, "sources": []}},
+                    "$set": {"updated_at": datetime.now(timezone.utc)},
+                },
+            )
+            yield 'data: {"type": "done"}\n\n'
+            return
+
         full = []
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -145,7 +170,12 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
             async with http.stream(
                 "POST",
                 f"{OLLAMA_URL}/api/chat",
-                json={"model": OLLAMA_CHAT_MODEL, "messages": messages, "stream": True},
+                json={
+                    "model": OLLAMA_CHAT_MODEL,
+                    "messages": messages,
+                    "stream": True,
+                    "options": {"temperature": 0.1, "num_ctx": 4096},
+                },
             ) as resp:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
