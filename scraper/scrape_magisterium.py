@@ -12,15 +12,15 @@ HEADERS = {"User-Agent": "NuncioAI-CorpusBuilder/2.0 (Traditional Catholic Resea
 
 # Index pages on papalencyclicals.net (pre-Vatican II: up to Pius XII, 1958)
 INDEX_SOURCES = [
-    {"category": "01_concilios", "type": "Ecumenical Council", "url": "https://www.papalencyclicals.net/councils"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius12"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius11"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/ben15"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius10"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/leo13"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius09"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/greg16"\},
-    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/ben14"\},
+    {"category": "01_concilios", "type": "Ecumenical Council", "url": "https://www.papalencyclicals.net/councils"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius12"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius11"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/ben15"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius10"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/leo13"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/pius09"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/greg16"},
+    {"category": "02_magisterio_papal", "type": "Papal Document", "url": "https://www.papalencyclicals.net/ben14"},
 ]
 
 SKIP_PATH_PARTS = ("category", "tag", "author", "page", "wp-", "feed", "about", "contact", "search")
