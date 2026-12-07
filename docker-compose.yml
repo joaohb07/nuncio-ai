@@ -1,0 +1,43 @@
+services:
+  nuncio-ollama:
+    image: ollama/ollama:latest
+    container_name: nuncio-ollama
+    restart: unless-stopped
+    volumes:
+      - ./data/ollama_models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - nuncio-net
+
+  nuncio-qdrant:
+    image: qdrant/qdrant:latest
+    container_name: nuncio-qdrant
+    restart: unless-stopped
+    volumes:
+      - ./data/qdrant_storage:/qdrant/storage
+    networks:
+      - nuncio-net
+
+  nuncio-mongo:
+    image: mongo:7
+    container_name: nuncio-mongo
+    restart: unless-stopped
+    volumes:
+      - ./data/db_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nuncio-net
+
+networks:
+  nuncio-net:
+    driver: bridge
