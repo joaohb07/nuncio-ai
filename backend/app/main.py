@@ -97,8 +97,11 @@ SYSTEM_PROMPT = (
 )
 
 TRANSLATE_PROMPT = (
-    "Translate the search query to concise theological English for vector retrieval. "
-    "Keep proper titles and Latin terms intact. Output only the English query."
+    "Given the recent chat context (if any) and the user's latest question, rewrite the latest question "
+    "into a standalone, concise theological English search query for vector retrieval. "
+    "Resolve pronouns (he, him, it, this council, that encyclical) using the chat history. "
+    "Use standard English ecclesiastical titles (e.g., First Council of Constantinople, Council of Trent, Rerum Novarum). "
+    "Output ONLY the standalone English query, nothing else."
 )
 
 app = FastAPI(title="Nuncio AI API")
@@ -156,7 +159,19 @@ async def current_user(authorization: str = Header(...)) -> dict:
         raise HTTPException(401, "Invalid token") from exc
 
 
-async def to_search_query(http: httpx.AsyncClient, message: str) -> str:
+async def to_search_query(http: httpx.AsyncClient, message: str, history: list[dict]) -> str:
+    history_lines = []
+    for m in history[-4:]:
+        role = "User" if m.get("role") == "user" else "Assistant"
+        snippet = (m.get("content") or "")[:350].replace("\n", " ")
+        history_lines.append(f"{role}: {snippet}")
+
+    user_prompt = (
+        f"Recent conversation:\n" + "\n".join(history_lines) + f"\n\nLatest question: {message}"
+        if history_lines
+        else f"Latest question: {message}"
+    )
+
     try:
         resp = await http.post(
             f"{OLLAMA_URL}/api/chat",
@@ -164,10 +179,10 @@ async def to_search_query(http: httpx.AsyncClient, message: str) -> str:
                 "model": OLLAMA_CHAT_MODEL,
                 "messages": [
                     {"role": "system", "content": TRANSLATE_PROMPT},
-                    {"role": "user", "content": message},
+                    {"role": "user", "content": user_prompt},
                 ],
                 "stream": False,
-                "options": {"temperature": 0.0, "num_ctx": 1024},
+                "options": {"temperature": 0.0, "num_ctx": 1536},
             },
             timeout=30.0,
         )
@@ -228,25 +243,27 @@ def load_corpus_items(refresh: bool = False) -> list[dict]:
     return [summarize_corpus_file(p) for p in files]
 
 
-def match_documents(message: str, items: list[dict]) -> list[tuple[str, str]]:
-    norm_msg = f" {normalize_text(message)} "
+def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]]:
+    norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
     scored: list[tuple[int, str, str]] = []
     for item in items:
-        norm_title = normalize_text(item["title"])
+        # Remove sufixo de ano/A.D. do título para casar "First Council of Constantinople – 381" com "First Council of Constantinople"
+        base_title = re.split(r"\s*[–—-]\s*\d{3,4}.*$", item["title"])[0]
+        norm_title = normalize_text(base_title)
         if len(norm_title) < 6:
             continue
-        if f" {norm_title} " in norm_msg:
+        if f" {norm_title} " in norm_haystack:
             scored.append((len(norm_title), item["category"], item["file"]))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [(cat, fname) for _, cat, fname in scored[:3]]
 
 
-def match_authors(message: str) -> list[str]:
-    norm_msg = f" {normalize_text(message)} "
+def match_authors(texts: list[str]) -> list[str]:
+    norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
     hits: list[tuple[int, str]] = []
     seen: set[str] = set()
     for alias, label in sorted(AUTHOR_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
-        if f" {alias} " in norm_msg and label not in seen:
+        if f" {alias} " in norm_haystack and label not in seen:
             seen.add(label)
             hits.append((len(alias), label))
     return [label for _, label in hits[:2]]
@@ -278,8 +295,8 @@ def select_hits(
     return picked
 
 
-async def retrieve_hits(vec: list[float], message: str, target_k: int, items: list[dict]) -> list:
-    matched_docs = match_documents(message, items)
+async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int, items: list[dict]) -> list:
+    matched_docs = match_documents(query_texts, items)
     picked: list = []
     seen_ids: set = set()
     per_file: dict[str, int] = {}
@@ -312,9 +329,10 @@ async def retrieve_hits(vec: list[float], message: str, target_k: int, items: li
                 per_file=per_file,
             )
         )
-        return picked
+        if picked:
+            return picked
 
-    matched_authors = match_authors(message)
+    matched_authors = match_authors(query_texts)
     if matched_authors:
         author_docs = [
             (item["category"], item["file"])
@@ -447,10 +465,13 @@ async def delete_all_chats(user: dict = Depends(current_user)) -> dict:
 @app.post("/chat/stream")
 async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> StreamingResponse:
     now = datetime.now(timezone.utc)
+    history: list[dict] = []
     if body.chat_id:
         cid = parse_oid(body.chat_id)
-        if not await mongo.chats.find_one({"_id": cid, "user_id": user["sub"]}):
+        existing = await mongo.chats.find_one({"_id": cid, "user_id": user["sub"]})
+        if not existing:
             raise HTTPException(404, "Chat not found")
+        history = existing.get("messages", [])
     else:
         ins = await mongo.chats.insert_one({
             "user_id": user["sub"],
@@ -461,7 +482,7 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
         cid = ins.inserted_id
 
     async with httpx.AsyncClient(timeout=120.0) as http:
-        search_query = await to_search_query(http, body.message)
+        search_query = await to_search_query(http, body.message, history)
         emb = await http.post(
             f"{OLLAMA_URL}/api/embed",
             json={"model": OLLAMA_EMBED_MODEL, "input": [search_query]},
@@ -472,7 +493,7 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
     items = load_corpus_items()
     meta_by_file = {(item["category"], item["file"]): item for item in items}
     target_k = min(max(body.top_k, 1), MAX_CONTEXT_CHUNKS)
-    hits = await retrieve_hits(vec, body.message, target_k, items)
+    hits = await retrieve_hits(vec, [body.message, search_query], target_k, items)
 
     sources = [
         {
