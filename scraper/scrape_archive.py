@@ -1,12 +1,9 @@
-import re
+import argparse
 import time
-from pathlib import Path
 
-import requests
+from tqdm import tqdm
 
-from corpus_schema import build_document, write_document
-
-BASE_CORPUS = Path(__file__).resolve().parent.parent / "data" / "corpus"
+from scraper_utils import BASE_CORPUS, ScraperStats, build_session, save_archive_item
 
 CATEGORY_TYPES = {
     "03_patristica": "Patristic Work",
@@ -25,77 +22,43 @@ CURATED_ITEMS = [
 ]
 
 
-def ocr_text_to_blocks(raw: str) -> list[dict]:
-    text = raw.replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", text)
-    blocks = []
-    for chunk in re.split(r"\n\s*\n+", text):
-        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
-        # Descarta número solto de página
-        lines = [ln for ln in lines if not re.fullmatch(r"\d{1,4}", ln)]
-        para = " ".join(lines).strip()
-        if len(para) < 40:
-            continue
-        blocks.append({"paragraph": len(blocks) + 1, "text": para})
-    return blocks
-
-
-def download_item(item: dict):
-    out_dir = BASE_CORPUS / item["category"]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ident = item["id"]
-    out_json = out_dir / f"{ident}.json"
-
-    if out_json.exists():
-        print(f"[SKIP] {ident}")
-        return
-
-    meta_resp = requests.get(f"https://archive.org/metadata/{ident}", timeout=25)
-    meta_resp.raise_for_status()
-    files = meta_resp.json().get("files", [])
-
-    txt_candidates = [
-        f["name"]
-        for f in files
-        if f.get("name", "").endswith(".txt") and not f.get("name", "").endswith("_meta.txt")
-    ]
-    if not txt_candidates:
-        print(f"[SKIP] No .txt for {ident}")
-        return
-
-    chosen = sorted(txt_candidates, key=lambda x: (0 if "_djvu.txt" in x else 1, len(x)))[0]
-    url = f"https://archive.org/download/{ident}/{chosen}"
-    print(f"[DOWNLOAD] {item['title']} -> {chosen}")
-    r = requests.get(url, timeout=60)
-    r.raise_for_status()
-
-    blocks = ocr_text_to_blocks(r.text)
-    payload = build_document(
-        doc_id=ident,
-        title=item["title"],
-        author=item["author"],
-        year=item["year"],
-        era="pre-1914",
-        category=item["category"],
-        doc_type=CATEGORY_TYPES[item["category"]],
-        language="en",
-        source_url=f"https://archive.org/details/{ident}",
-        blocks=blocks,
-    )
-    ok, reason = write_document(out_json, payload)
-    status = "SAVED" if ok else f"REJECTED ({reason})"
-    print(f"   [{status}] {out_json.name} ({payload['total_paragraphs']} blocks)")
-
-
-def run():
+def run(limit: int | None = None, force: bool = False) -> ScraperStats:
+    stats = ScraperStats("archive_curated")
+    session = build_session()
     print("=== Downloading Curated Pre-1914 Works ===")
-    for item in CURATED_ITEMS:
+
+    items = CURATED_ITEMS[:limit] if limit is not None else CURATED_ITEMS
+    for item in tqdm(items, desc="Curated Archive.org", unit="book"):
+        out_dir = BASE_CORPUS / item["category"]
         try:
-            download_item(item)
-            time.sleep(1.0)
+            saved, skipped, rejected = save_archive_item(
+                session,
+                item["id"],
+                out_dir=out_dir,
+                category=item["category"],
+                doc_type=CATEGORY_TYPES[item["category"]],
+                title=item["title"],
+                author=item["author"],
+                year=item["year"],
+                era="pre-1914",
+                language="en",
+                force=force,
+            )
+            stats.saved += saved
+            stats.skipped += skipped
+            stats.rejected += rejected
+            time.sleep(0.5)
         except Exception as e:
+            stats.errors += 1
             print(f"[ERROR] {item['id']}: {e}")
+
+    print(stats.summary())
+    return stats
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description="Download curated pre-1914 works from Archive.org")
+    parser.add_argument("--limit", type=int, default=None, help="Optional max items (default: all)")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing JSON files")
+    args = parser.parse_args()
+    run(limit=args.limit, force=args.force)

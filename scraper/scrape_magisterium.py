@@ -1,15 +1,14 @@
-import re
+import argparse
 import time
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from tqdm import tqdm
 
 from corpus_schema import build_document, clean_text, write_document
-
-BASE_CORPUS = Path(__file__).resolve().parent.parent / "data" / "corpus"
-HEADERS = {"User-Agent": "NuncioAI-CorpusBuilder/2.1 (Traditional Catholic Research Archive)"}
+from scraper_utils import BASE_CORPUS, ScraperStats, build_session, extract_year, slugify
 
 INDEX_SOURCES = [
     {"category": "01_concilios", "type": "Ecumenical Council", "url": "https://www.papalencyclicals.net/councils"},
@@ -26,24 +25,14 @@ INDEX_SOURCES = [
 SKIP_PATH_PARTS = ("category", "tag", "author", "page", "wp-", "feed", "about", "contact", "search")
 
 
-def slugify(value: str) -> str:
-    value = re.sub(r"[^a-zA-Z0-9]+", "-", value.lower()).strip("-")
-    return value[:90] or "document"
-
-
-def extract_year(text: str) -> int | None:
-    years = [int(y) for y in re.findall(r"\b(3\d{2}|[4-9]\d{2}|1\d{3})\b", text)]
-    valid = [y for y in years if 300 <= y <= 1958]
-    return valid[0] if valid else None
-
-
-def discover_links(index_url: str, category: str) -> list[str]:
-    resp = requests.get(index_url, headers=HEADERS, timeout=25)
+def discover_links(session: requests.Session, index_url: str, category: str) -> list[str]:
+    resp = session.get(index_url, timeout=25)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "lxml")
 
     base_prefix = urlparse(index_url).path.rstrip("/")
-    links, seen = [], set()
+    links: list[str] = []
+    seen: set[str] = set()
 
     for a in soup.find_all("a", href=True):
         full = urljoin(index_url, a["href"]).split("#")[0].rstrip("/")
@@ -75,10 +64,9 @@ def extract_blocks(html: str) -> tuple[str, list[dict]]:
         tag.decompose()
 
     root = soup.find("article") or soup.find("main") or soup.body or soup
-    blocks = []
+    blocks: list[dict] = []
 
     for el in root.find_all(["h2", "h3", "p", "li"]):
-        # Evita re-emitir <p> ou <li> aninhado dentro de outro bloco já capturado
         if el.find_parent(["p", "li"]) is not None:
             continue
         txt = clean_text(el.get_text(" ", strip=True))
@@ -93,24 +81,29 @@ def extract_blocks(html: str) -> tuple[str, list[dict]]:
     return title, blocks
 
 
-def fetch_page(url: str) -> tuple[str, str, list[dict]]:
-    resp = requests.get(url, headers=HEADERS, timeout=25)
+def fetch_page(session: requests.Session, url: str) -> tuple[str, str, list[dict]]:
+    resp = session.get(url, timeout=25)
     resp.raise_for_status()
     resp.encoding = resp.apparent_encoding or "utf-8"
     title, blocks = extract_blocks(resp.text)
     return resp.text, title, blocks
 
 
-def expand_trent_subpages(index_url: str, html: str) -> list[str]:
+def expand_council_subpages(index_url: str, html: str) -> list[str]:
     soup = BeautifulSoup(html, "lxml")
-    out, seen = [], set()
+    base_slug = urlparse(index_url).path.rstrip("/").split("/")[-1].lower()
+    keyword = "trent" if "trent" in base_slug else base_slug
+    out: list[str] = []
+    seen: set[str] = set()
     for a in soup.find_all("a", href=True):
         full = urljoin(index_url, a["href"]).split("#")[0].rstrip("/")
         parsed = urlparse(full)
         if parsed.netloc != "www.papalencyclicals.net":
             continue
         low = parsed.path.lower()
-        if full == index_url or "trent" not in low:
+        if full == index_url or keyword not in low:
+            continue
+        if "ecum21" in low or "vatican-ii" in low:
             continue
         if full not in seen:
             seen.add(full)
@@ -118,16 +111,34 @@ def expand_trent_subpages(index_url: str, html: str) -> list[str]:
     return out
 
 
-def save_url(url: str, out_dir: Path, author: str, category: str, doc_type: str, force: bool = False) -> None:
+def save_url(
+    session: requests.Session,
+    url: str,
+    out_dir: Path,
+    author: str,
+    category: str,
+    doc_type: str,
+    stats: ScraperStats,
+    *,
+    force: bool = False,
+    visited: set[str] | None = None,
+) -> None:
+    if visited is not None:
+        if url in visited:
+            return
+        visited.add(url)
+
     slug = slugify(urlparse(url).path)
     out_file = out_dir / f"{slug}.json"
     if out_file.exists() and not force:
+        stats.skipped += 1
         return
 
-    html, title, blocks = fetch_page(url)
+    html, title, blocks = fetch_page(session, url)
     sample_head = " ".join(b["text"] for b in blocks[:5])
     year = extract_year(f"{title} {sample_head}")
     if year and year > 1958:
+        stats.skipped += 1
         return
 
     payload = build_document(
@@ -135,48 +146,88 @@ def save_url(url: str, out_dir: Path, author: str, category: str, doc_type: str,
         title=title,
         author=author,
         year=year,
-        era="pre-1914" if (year and year <= 1914) else "pre-vatican-ii",
+        era="pre-1914" if (year is None or year <= 1914) else "pre-vatican-ii",
         category=category,
         doc_type=doc_type,
         language="en",
         source_url=url,
         blocks=blocks,
     )
-    ok, reason = write_document(out_file, payload)
+    ok, _ = write_document(out_file, payload)
     if ok:
-        print(f"   [SAVED] {out_file.name} ({payload['total_paragraphs']} blocks, year={year})")
+        stats.saved += 1
         return
 
-    print(f"   [REJECTED] {out_file.name}: {reason}")
-    if category == "01_concilios" and "trent" in url.lower():
-        sublinks = expand_trent_subpages(url, html)
-        print(f"   [EXPAND] Trento -> {len(sublinks)} subpáginas")
-        for sub in sublinks:
-            time.sleep(0.8)
-            save_url(sub, out_dir, author, category, doc_type, force=force)
+    if category == "01_concilios":
+        sublinks = expand_council_subpages(url, html)
+        if sublinks:
+            for sub in sublinks:
+                time.sleep(0.4)
+                try:
+                    save_url(
+                        session,
+                        sub,
+                        out_dir,
+                        author,
+                        category,
+                        doc_type,
+                        stats,
+                        force=force,
+                        visited=visited,
+                    )
+                except Exception:
+                    stats.errors += 1
+            return
+
+    stats.rejected += 1
 
 
-def run():
+def run(limit: int | None = None, force: bool = False) -> ScraperStats:
+    stats = ScraperStats("magisterium")
+    session = build_session()
+    visited: set[str] = set()
     print("=== Crawling Pre-Vatican II Councils & Papal Documents ===")
+
+    candidates: list[tuple[dict, str]] = []
     for src in INDEX_SOURCES:
+        try:
+            links = discover_links(session, src["url"], src["category"])
+            for url in links:
+                candidates.append((src, url))
+        except Exception as e:
+            stats.errors += 1
+            print(f"[ERROR] Index failed {src['url']}: {e}")
+
+    if limit is not None:
+        candidates = candidates[:limit]
+
+    for src, url in tqdm(candidates, desc="Magisterium & Councils", unit="doc"):
         out_dir = BASE_CORPUS / src["category"]
         out_dir.mkdir(parents=True, exist_ok=True)
-        print(f"\n[INDEX] {src['url']}")
-        try:
-            links = discover_links(src["url"], src["category"])
-        except Exception as e:
-            print(f"[ERROR] Index failed {src['url']}: {e}")
-            continue
-
-        print(f"   Found {len(links)} candidate links")
         author = urlparse(src["url"]).path.strip("/")
-        for url in links:
-            try:
-                save_url(url, out_dir, author, src["category"], src["type"])
-                time.sleep(0.8)
-            except Exception as e:
-                print(f"   [ERROR] {url}: {e}")
+        try:
+            save_url(
+                session,
+                url,
+                out_dir,
+                author,
+                src["category"],
+                src["type"],
+                stats,
+                force=force,
+                visited=visited,
+            )
+            time.sleep(0.4)
+        except Exception:
+            stats.errors += 1
+
+    print(stats.summary())
+    return stats
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description="Scrape pre-Vatican II councils & papal documents")
+    parser.add_argument("--limit", type=int, default=None, help="Optional max items (default: all)")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing JSON files")
+    args = parser.parse_args()
+    run(limit=args.limit, force=args.force)

@@ -8,6 +8,7 @@ VALID_CATEGORIES = {
     "03_patristica",
     "04_catecismos",
     "05_livros_pre_1914",
+    "06_historia_da_igreja",
 }
 
 
@@ -82,3 +83,23 @@ def write_document(path: Path, payload: dict) -> tuple[bool, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return True, reason
+
+
+def clean_corpus_directory(base_corpus: Path) -> int:
+    """Remove todos os ficheiros gerados em data/corpus, preservando .gitkeep."""
+    removed = 0
+    if base_corpus.exists():
+        for item in base_corpus.rglob("*"):
+            if item.is_file() and item.name != ".gitkeep":
+                item.unlink()
+                removed += 1
+        # Remove subdiretórios vazios extras que não sejam categorias válidas
+        for subdir in sorted(base_corpus.iterdir(), reverse=True):
+            if subdir.is_dir() and subdir.name not in VALID_CATEGORIES:
+                try:
+                    subdir.rmdir()
+                except OSError:
+                    pass
+    for cat in sorted(VALID_CATEGORIES):
+        (base_corpus / cat).mkdir(parents=True, exist_ok=True)
+    return removed
