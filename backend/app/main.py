@@ -1,3 +1,11 @@
+"""
+Nuncio AI — FastAPI Retrieval-Augmented Generation (RAG) Backend.
+
+Handles JWT authentication, persistent chat history in MongoDB, conversational
+query contextualization via Ollama, bilingual document/category/author routing,
+and streaming SSE responses grounded exclusively in the Qdrant vector corpus.
+"""
+
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -29,12 +37,17 @@ from app.config import (
     QDRANT_URL,
 )
 
+# Minimum cosine similarity threshold for open (unfiltered) vector search
 MIN_SCORE = 0.55
+# Maximum chunks taken from a single file during open search to preserve source diversity
 MAX_PER_FILE = 2
+# Maximum chunks taken from a matched file when a specific book/council title is detected
 MAX_PER_FILE_MATCHED = 6
+# Total context chunks passed into the LLM prompt window
 MAX_CONTEXT_CHUNKS = 6
 NO_CONTEXT_REPLY = "O corpus indexado não traz base suficiente para responder a essa pergunta."
 
+# Maps raw Papal directory slugs from papalencyclicals.net to readable Portuguese labels
 AUTHOR_LABELS = {
     "pius12": "Pio XII",
     "pius11": "Pio XI",
@@ -52,6 +65,7 @@ AUTHOR_LABELS = {
     "ben14": "Bento XIV",
 }
 
+# Maps normalized Portuguese/Latin Papal aliases to canonical author labels
 AUTHOR_ALIASES = {
     "pio xii": "Pio XII",
     "pio 12": "Pio XII",
@@ -83,13 +97,44 @@ AUTHOR_ALIASES = {
     "bento 14": "Bento XIV",
 }
 
+# Maps normalized category keywords in user queries to corpus directory names
+CATEGORY_ALIASES = {
+    "concilio": "01_concilios",
+    "concilios": "01_concilios",
+    "ecumenical council": "01_concilios",
+    "magisterio papal": "02_magisterio_papal",
+    "enciclica": "02_magisterio_papal",
+    "enciclicas": "02_magisterio_papal",
+    "patristica": "03_patristica",
+    "padres da igreja": "03_patristica",
+    "church fathers": "03_patristica",
+    "catecismo": "04_catecismos",
+    "catecismos": "04_catecismos",
+    "livros pre 1914": "05_livros_pre_1914",
+    "historia da igreja": "06_historia_da_igreja",
+    "church history": "06_historia_da_igreja",
+}
+
+# Common Portuguese/English stop words ignored during token-set title matching
+TITLE_STOPWORDS = {
+    "o", "a", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na",
+    "the", "of", "and", "to", "in", "on", "for", "with", "by", "from", "book", "vol", "volume",
+    "part", "chapter", "chapters", "first", "second", "third", "fourth",
+}
+
+# Common English spelling variations across ecclesiastical/patristic sources
+SPELLING_SYNONYMS = {
+    "nicea": "nicaea",
+    "anti": "anti",
+}
+
 SYSTEM_PROMPT = (
     "És o Nuncio AI, assistente de pesquisa sobre o corpus fornecido. "
     "Responde em português apenas com base nos excertos abaixo. "
     "Cada excerto traz no cabeçalho [categoria | título | autor | ano]. "
-    "Respeita o autor e o título de cada cabeçalho: não atribuas a um papa o documento de outro, "
+    "Respeita o autor e o título de cada cabeçalho: não atribuas a um papa ou concílio o documento de outro, "
     "e se a pergunta indicar o autor errado, corrige com base no cabeçalho. "
-    "Quando um documento citar outro papa ou encíclica anterior, distingue quem escreve de quem é citado. "
+    "Quando um documento citar outro papa, concílio ou encíclica anterior, distingue quem escreve de quem é citado. "
     "Não inventes datas, factos biográficos ou sessões ausentes dos excertos. "
     "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente. "
     "Ao traduzir excertos em inglês, usa: matter=matéria, form=forma, baptism=batismo "
@@ -100,34 +145,44 @@ TRANSLATE_PROMPT = (
     "Given the recent chat context (if any) and the user's latest question, rewrite the latest question "
     "into a standalone, concise theological English search query for vector retrieval. "
     "Resolve pronouns (he, him, it, this council, that encyclical) using the chat history. "
-    "Use standard English ecclesiastical titles (e.g., First Council of Constantinople, Council of Trent, Rerum Novarum). "
-    "Output ONLY the standalone English query, nothing else."
+    "Use standard English ecclesiastical spelling (e.g., First Council of Constantinople, Second Council of Nicaea, "
+    "Council of Trent, Rerum Novarum). Output ONLY the standalone English query, nothing else."
 )
 
 app = FastAPI(title="Nuncio AI API")
 mongo = AsyncIOMotorClient(MONGO_URI)[MONGO_DB]
 qdrant = AsyncQdrantClient(url=QDRANT_URL)
 pwd = PasswordHash.recommended()
+
+# In-memory file metadata cache keyed by filesystem path -> ((mtime_ns, size), summary_dict)
 _corpus_cache: dict[str, tuple[tuple[int, int], dict]] = {}
 
 
 class AuthIn(BaseModel):
+    """Request payload for user registration and login."""
+
     email: str
     password: str
 
 
 class ChatIn(BaseModel):
+    """Request payload for streaming RAG chat completions."""
+
     chat_id: str | None = None
     message: str
     top_k: int = MAX_CONTEXT_CHUNKS
 
 
 def normalize_text(value: str) -> str:
+    """Fold Unicode accents to ASCII, lowercase, normalize spelling variants, and collapse punctuation."""
     folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+    cleaned = re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+    tokens = [SPELLING_SYNONYMS.get(tok, tok) for tok in cleaned.split()]
+    return " ".join(tokens)
 
 
 def format_author(raw: str | None) -> str:
+    """Convert raw Papal directory codes into human-readable names while preserving full author strings."""
     code = (raw or "").strip()
     if not code:
         return ""
@@ -135,6 +190,7 @@ def format_author(raw: str | None) -> str:
 
 
 def parse_oid(value: str) -> ObjectId:
+    """Validate and parse a MongoDB ObjectId string, raising HTTP 400 on malformed IDs."""
     try:
         return ObjectId(value)
     except InvalidId as exc:
@@ -142,6 +198,7 @@ def parse_oid(value: str) -> ObjectId:
 
 
 def make_token(user_id: str, email: str) -> str:
+    """Generate a signed HS256 JWT valid for 7 days."""
     payload = {
         "sub": user_id,
         "email": email,
@@ -151,6 +208,7 @@ def make_token(user_id: str, email: str) -> str:
 
 
 async def current_user(authorization: str = Header(...)) -> dict:
+    """FastAPI dependency that extracts and verifies the Bearer JWT from the Authorization header."""
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "Missing Bearer token")
     try:
@@ -160,6 +218,10 @@ async def current_user(authorization: str = Header(...)) -> dict:
 
 
 async def to_search_query(http: httpx.AsyncClient, message: str, history: list[dict]) -> str:
+    """
+    Rewrite the user's latest message into a standalone English retrieval query
+    using the last 4 chat messages to resolve coreferences and pronouns.
+    """
     history_lines = []
     for m in history[-4:]:
         role = "User" if m.get("role") == "user" else "Assistant"
@@ -167,7 +229,7 @@ async def to_search_query(http: httpx.AsyncClient, message: str, history: list[d
         history_lines.append(f"{role}: {snippet}")
 
     user_prompt = (
-        f"Recent conversation:\n" + "\n".join(history_lines) + f"\n\nLatest question: {message}"
+        "Recent conversation:\n" + "\n".join(history_lines) + f"\n\nLatest question: {message}"
         if history_lines
         else f"Latest question: {message}"
     )
@@ -194,6 +256,7 @@ async def to_search_query(http: httpx.AsyncClient, message: str, history: list[d
 
 
 def summarize_corpus_file(path: Path) -> dict:
+    """Read a corpus JSON file (with mtime/size caching) and compute health and preview metrics."""
     st = path.stat()
     sig = (st.st_mtime_ns, st.st_size)
     key = str(path)
@@ -232,6 +295,7 @@ def summarize_corpus_file(path: Path) -> dict:
 
 
 def load_corpus_items(refresh: bool = False) -> list[dict]:
+    """Scan CORPUS_DIR for all JSON documents, pruning stale entries from the metadata cache."""
     if refresh:
         _corpus_cache.clear()
     root = Path(CORPUS_DIR)
@@ -243,22 +307,88 @@ def load_corpus_items(refresh: bool = False) -> list[dict]:
     return [summarize_corpus_file(p) for p in files]
 
 
+def title_variants(raw_title: str) -> list[str]:
+    """
+    Generate normalized candidate title strings from bilingual, parenthetical,
+    and date-suffixed titles (e.g., 'Second Council of Nicaea: 787 A.D.' or
+    'Judaísmo e o Vaticano (Judaism and the Vatican)').
+    """
+    variants: list[str] = []
+    # Strip trailing year/A.D. suffixes separated by colon, hyphen, en-dash, or em-dash
+    cleaned = re.split(r"\s*[:–—-]\s*\d{3,4}.*$", raw_title)[0].strip()
+    if cleaned:
+        variants.append(cleaned)
+
+    # Split bilingual or author-annotated titles: "Portuguese Title (English Title)"
+    m = re.match(r"^(.+?)\s*\(([^()]{4,})\)\s*$", cleaned)
+    if m:
+        variants.append(m.group(1).strip())
+        variants.append(m.group(2).strip())
+
+    # Split main title before a subtitle colon if substantial
+    if ":" in cleaned:
+        head = cleaned.split(":", 1)[0].strip()
+        if len(head) >= 8:
+            variants.append(head)
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for v in variants:
+        norm = normalize_text(v)
+        if len(norm) >= 6 and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _significant_tokens(norm_text: str) -> set[str]:
+    """Extract content-bearing tokens (excluding stop words and 1-char noise) for fuzzy title matching."""
+    return {tok for tok in norm_text.split() if len(tok) >= 2 and tok not in TITLE_STOPWORDS}
+
+
 def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]]:
+    """
+    Match explicit document titles mentioned in either the raw user prompt or the
+    translated English search query using both exact phrase containment and
+    full significant-token overlap (handling hyphenation differences like 'anti-crista' vs 'anticrista').
+    """
     norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
+    haystack_tokens = set(norm_haystack.split())
+    # Also build a collapsed version without spaces around compound prefixes ("anti crista" -> "anticrista")
+    collapsed_haystack = norm_haystack.replace("anti ", "anti")
+    collapsed_tokens = set(collapsed_haystack.split())
+
     scored: list[tuple[int, str, str]] = []
+    seen_files: set[tuple[str, str]] = set()
+
     for item in items:
-        # Remove sufixo de ano/A.D. do título para casar "First Council of Constantinople – 381" com "First Council of Constantinople"
-        base_title = re.split(r"\s*[–—-]\s*\d{3,4}.*$", item["title"])[0]
-        norm_title = normalize_text(base_title)
-        if len(norm_title) < 6:
+        key = (item["category"], item["file"])
+        if key in seen_files:
             continue
-        if f" {norm_title} " in norm_haystack:
-            scored.append((len(norm_title), item["category"], item["file"]))
+
+        best_score = 0
+        for norm_title in title_variants(item["title"]):
+            collapsed_title = norm_title.replace("anti ", "anti")
+            # 1. Exact phrase match (highest confidence)
+            if f" {norm_title} " in norm_haystack or f" {collapsed_title} " in collapsed_haystack:
+                best_score = max(best_score, len(norm_title) + 100)
+                continue
+
+            # 2. All significant words present (requires >= 3 distinct content words to avoid false positives)
+            sig = _significant_tokens(collapsed_title)
+            if len(sig) >= 3 and sig.issubset(collapsed_tokens | haystack_tokens):
+                best_score = max(best_score, len(norm_title))
+
+        if best_score > 0:
+            seen_files.add(key)
+            scored.append((best_score, item["category"], item["file"]))
+
     scored.sort(key=lambda x: x[0], reverse=True)
     return [(cat, fname) for _, cat, fname in scored[:3]]
 
 
 def match_authors(texts: list[str]) -> list[str]:
+    """Detect canonical Papal author names referenced in the user query or translated search query."""
     norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
     hits: list[tuple[int, str]] = []
     seen: set[str] = set()
@@ -267,6 +397,16 @@ def match_authors(texts: list[str]) -> list[str]:
             seen.add(label)
             hits.append((len(alias), label))
     return [label for _, label in hits[:2]]
+
+
+def match_categories(texts: list[str]) -> list[str]:
+    """Detect explicit corpus category hints (e.g., 'história da Igreja', 'patrística') in the query."""
+    norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
+    cats: list[str] = []
+    for alias, cat in sorted(CATEGORY_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if f" {alias} " in norm_haystack and cat not in cats:
+            cats.append(cat)
+    return cats[:2]
 
 
 def select_hits(
@@ -278,6 +418,7 @@ def select_hits(
     seen_ids: set | None = None,
     per_file: dict[str, int] | None = None,
 ) -> list:
+    """Filter Qdrant scored points by similarity threshold, deduplication, and per-file caps."""
     picked = []
     seen = seen_ids if seen_ids is not None else set()
     counts = per_file if per_file is not None else {}
@@ -296,11 +437,19 @@ def select_hits(
 
 
 async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int, items: list[dict]) -> list:
+    """
+    Cascading multi-stage vector retrieval:
+      1. Exact/token-matched document filter (up to MAX_PER_FILE_MATCHED chunks from the named work).
+      2. Author-scoped filter when a specific Pope is mentioned.
+      3. Category-scoped filter when a corpus section (e.g., 'história da Igreja') is named.
+      4. Open corpus-wide semantic search as fallback.
+    """
     matched_docs = match_documents(query_texts, items)
     picked: list = []
     seen_ids: set = set()
     per_file: dict[str, int] = {}
 
+    # Stage 1: Scoped to explicitly named document(s)
     if matched_docs:
         doc_filters = [
             Filter(
@@ -324,7 +473,7 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
                 scoped_raw,
                 target_k,
                 per_file_cap=MAX_PER_FILE_MATCHED,
-                min_score=0.45,
+                min_score=0.42,
                 seen_ids=seen_ids,
                 per_file=per_file,
             )
@@ -332,6 +481,7 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
         if picked:
             return picked
 
+    # Stage 2: Scoped to explicitly named Papal author(s)
     matched_authors = match_authors(query_texts)
     if matched_authors:
         author_docs = [
@@ -368,6 +518,34 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
                 )
             )
 
+    # Stage 3: Scoped to explicitly named corpus category (e.g., 06_historia_da_igreja)
+    remaining = target_k - len(picked)
+    matched_cats = match_categories(query_texts)
+    if remaining > 0 and matched_cats:
+        cat_filters = [
+            FieldCondition(key="category", match=MatchValue(value=cat))
+            for cat in matched_cats
+        ]
+        cat_raw = (
+            await qdrant.query_points(
+                collection_name=QDRANT_COLLECTION,
+                query=vec,
+                query_filter=Filter(should=cat_filters),
+                limit=16,
+            )
+        ).points
+        picked.extend(
+            select_hits(
+                cat_raw,
+                remaining,
+                per_file_cap=3,
+                min_score=0.48,
+                seen_ids=seen_ids,
+                per_file=per_file,
+            )
+        )
+
+    # Stage 4: Open corpus-wide semantic fallback
     remaining = target_k - len(picked)
     if remaining > 0:
         open_raw = (
@@ -392,6 +570,7 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
 
 
 def format_excerpt_header(payload: dict, meta_by_file: dict[tuple[str, str], dict]) -> str:
+    """Build the bracketed metadata header prepended to each retrieved chunk in the LLM prompt."""
     meta = meta_by_file.get((payload["category"], payload["file"]), {})
     author = payload.get("author") or meta.get("author") or ""
     year = payload.get("year") if payload.get("year") is not None else meta.get("year")
@@ -405,11 +584,13 @@ def format_excerpt_header(payload: dict, meta_by_file: dict[tuple[str, str], dic
 
 @app.get("/health")
 async def health() -> dict:
+    """Lightweight liveness check reporting the active Ollama chat model."""
     return {"status": "ok", "model": OLLAMA_CHAT_MODEL}
 
 
 @app.post("/auth/register")
 async def register(body: AuthIn) -> dict:
+    """Register a new user account with Argon2 password hashing and return a JWT."""
     email = body.email.strip().lower()
     if await mongo.users.find_one({"email": email}):
         raise HTTPException(409, "Email already registered")
@@ -419,6 +600,7 @@ async def register(body: AuthIn) -> dict:
 
 @app.post("/auth/login")
 async def login(body: AuthIn) -> dict:
+    """Authenticate an existing user and return a signed JWT."""
     email = body.email.strip().lower()
     user = await mongo.users.find_one({"email": email})
     if not user or not pwd.verify(body.password, user["hash"]):
@@ -428,18 +610,21 @@ async def login(body: AuthIn) -> dict:
 
 @app.get("/corpus")
 async def list_corpus(refresh: bool = False, user: dict = Depends(current_user)) -> dict:
+    """Return all indexed corpus documents along with paragraph counts and health flags."""
     items = load_corpus_items(refresh=refresh)
     return {"total": len(items), "items": items}
 
 
 @app.get("/chats")
 async def list_chats(user: dict = Depends(current_user)) -> list[dict]:
+    """List all chat sessions belonging to the authenticated user, ordered by most recently updated."""
     cursor = mongo.chats.find({"user_id": user["sub"]}, {"messages": 0}).sort("updated_at", -1)
     return [{"id": str(c["_id"]), "title": c["title"]} async for c in cursor]
 
 
 @app.get("/chats/{chat_id}")
 async def get_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
+    """Fetch full message history and cited sources for a single chat session."""
     cid = parse_oid(chat_id)
     chat = await mongo.chats.find_one({"_id": cid, "user_id": user["sub"]})
     if not chat:
@@ -449,6 +634,7 @@ async def get_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
 
 @app.delete("/chats/{chat_id}")
 async def delete_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
+    """Delete a single chat session owned by the authenticated user."""
     cid = parse_oid(chat_id)
     res = await mongo.chats.delete_one({"_id": cid, "user_id": user["sub"]})
     if res.deleted_count == 0:
@@ -458,12 +644,20 @@ async def delete_chat(chat_id: str, user: dict = Depends(current_user)) -> dict:
 
 @app.delete("/chats")
 async def delete_all_chats(user: dict = Depends(current_user)) -> dict:
+    """Delete all chat sessions owned by the authenticated user."""
     res = await mongo.chats.delete_many({"user_id": user["sub"]})
     return {"deleted": res.deleted_count}
 
 
 @app.post("/chat/stream")
 async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> StreamingResponse:
+    """
+    Execute the end-to-end RAG pipeline and stream tokens via Server-Sent Events (SSE):
+      1. Load or create the MongoDB chat document.
+      2. Contextualize and translate the user's question into an English vector query.
+      3. Embed the query via Ollama and retrieve scoped chunks from Qdrant.
+      4. Persist messages and stream grounded Portuguese tokens back to the client.
+    """
     now = datetime.now(timezone.utc)
     history: list[dict] = []
     if body.chat_id:
@@ -493,6 +687,7 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
     items = load_corpus_items()
     meta_by_file = {(item["category"], item["file"]): item for item in items}
     target_k = min(max(body.top_k, 1), MAX_CONTEXT_CHUNKS)
+    # Pass both raw message (for PT titles/categories) and translated query (for EN titles)
     hits = await retrieve_hits(vec, [body.message, search_query], target_k, items)
 
     sources = [
