@@ -2,7 +2,7 @@
 Nuncio AI — FastAPI Retrieval-Augmented Generation (RAG) Backend.
 
 Handles JWT authentication, persistent chat history in MongoDB, conversational
-query contextualization via Ollama, bilingual document/category/author routing,
+query contextualization via Ollama, bilingual document/author/category routing,
 and streaming SSE responses grounded exclusively in the Qdrant vector corpus.
 """
 
@@ -115,38 +115,51 @@ CATEGORY_ALIASES = {
     "church history": "06_historia_da_igreja",
 }
 
-# Common Portuguese/English stop words ignored during token-set title matching
+# Common Portuguese/English stop words ignored during token-set title/author matching
 TITLE_STOPWORDS = {
     "o", "a", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na",
+    "sobre", "livro", "obra", "resumo", "fale", "discorra", "explique", "diz", "que", "qual",
     "the", "of", "and", "to", "in", "on", "for", "with", "by", "from", "book", "vol", "volume",
-    "part", "chapter", "chapters", "first", "second", "third", "fourth",
+    "part", "chapter", "chapters", "decrees", "general", "ecumenical", "ad", "a", "d",
 }
 
 # Common English spelling variations across ecclesiastical/patristic sources
 SPELLING_SYNONYMS = {
     "nicea": "nicaea",
-    "anti": "anti",
+    "chalcedonia": "chalcedon",
+    "calcedonia": "chalcedon",
+    "constanca": "constance",
+    "trento": "trent",
+    "efeso": "ephesus",
+    "latrao": "lateran",
+    "florenca": "florence",
+    "basileia": "basel",
+    "lyon": "lyons",
+    "vienne": "vienne",
+    "vaticano": "vatican",
 }
 
 SYSTEM_PROMPT = (
-    "És o Nuncio AI, assistente de pesquisa sobre o corpus fornecido. "
-    "Responde em português apenas com base nos excertos abaixo. "
-    "Cada excerto traz no cabeçalho [categoria | título | autor | ano]. "
-    "Respeita o autor e o título de cada cabeçalho: não atribuas a um papa ou concílio o documento de outro, "
-    "e se a pergunta indicar o autor errado, corrige com base no cabeçalho. "
-    "Quando um documento citar outro papa, concílio ou encíclica anterior, distingue quem escreve de quem é citado. "
-    "Não inventes datas, factos biográficos ou sessões ausentes dos excertos. "
-    "Se os excertos não responderem à pergunta, diz apenas que o corpus indexado não traz base suficiente. "
-    "Ao traduzir excertos em inglês, usa: matter=matéria, form=forma, baptism=batismo "
-    '("Eu te batizo..."), Council of Trent=Concílio de Trento.'
+    "És o Nuncio AI, assistente de pesquisa estritamente fiel ao corpus fornecido. "
+    "Responde em português APENAS com factos explicitamente escritos nos excertos abaixo. "
+    "Regras obrigatórias:\n"
+    "1. NUNCA uses conhecimento externo nem completes listas ou doutrinas de memória.\n"
+    "2. Cada excerto tem o cabeçalho [categoria | título | autor | ano]. "
+    "Só atribui uma afirmação a um concílio, papa ou livro se ela estiver num excerto cujo cabeçalho seja exatamente esse documento.\n"
+    "3. Ao fazer listas ou enumerar pontos, escreve cada ponto apenas UMA vez, de forma concisa e objetiva, sem repetir itens.\n"
+    "4. Se os excertos recuperados não tratarem do documento ou tema perguntado, responde APENAS: "
+    '"O corpus indexado não traz base suficiente para responder a essa pergunta."\n'
+    "5. Terminologia em português: matter=matéria, form=forma, baptism=batismo, Council of Trent=Concílio de Trento."
 )
 
 TRANSLATE_PROMPT = (
     "Given the recent chat context (if any) and the user's latest question, rewrite the latest question "
-    "into a standalone, concise theological English search query for vector retrieval. "
+    "into a standalone, concise English search query for vector retrieval. "
     "Resolve pronouns (he, him, it, this council, that encyclical) using the chat history. "
-    "Use standard English ecclesiastical spelling (e.g., First Council of Constantinople, Second Council of Nicaea, "
-    "Council of Trent, Rerum Novarum). Output ONLY the standalone English query, nothing else."
+    "Use standard English ecclesiastical spelling (e.g., First Council of Nicaea, Second Council of Nicaea, "
+    "First Council of Constantinople, Second Council of Constantinople, Council of Ephesus, "
+    "Council of Chalcedon, Council of Constance, First Vatican Council, Council of Trent). "
+    "Output ONLY the standalone English query, nothing else."
 )
 
 app = FastAPI(title="Nuncio AI API")
@@ -174,9 +187,11 @@ class ChatIn(BaseModel):
 
 
 def normalize_text(value: str) -> str:
-    """Fold Unicode accents to ASCII, lowercase, normalize spelling variants, and collapse punctuation."""
-    folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
-    cleaned = re.sub(r"[^a-z0-9]+", " ", folded.lower()).strip()
+    """Fold Unicode accents to ASCII, lowercase, collapse compound 'anti-' prefixes, and normalize spellings."""
+    folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii").lower()
+    # Collapse hyphenated prefixes like "anti-crista" -> "anticrista" before stripping punctuation
+    folded = re.sub(r"\banti[- ]+", "anti", folded)
+    cleaned = re.sub(r"[^a-z0-9]+", " ", folded).strip()
     tokens = [SPELLING_SYNONYMS.get(tok, tok) for tok in cleaned.split()]
     return " ".join(tokens)
 
@@ -307,35 +322,37 @@ def load_corpus_items(refresh: bool = False) -> list[dict]:
     return [summarize_corpus_file(p) for p in files]
 
 
+def _strip_dates(text: str) -> str:
+    """Remove trailing or inline council years/ranges like '1414-18', ': 787 A.D.', or '– 381'."""
+    cleaned = re.sub(r"[:–—-]?\s*\b\d{3,4}(?:\s*[-–—]\s*\d{2,4})?\s*(?:a\.?d\.?)?\b", " ", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def title_variants(raw_title: str) -> list[str]:
     """
     Generate normalized candidate title strings from bilingual, parenthetical,
-    and date-suffixed titles (e.g., 'Second Council of Nicaea: 787 A.D.' or
-    'Judaísmo e o Vaticano (Judaism and the Vatican)').
+    and date-suffixed titles (e.g., 'Council of Constance 1414-18',
+    'Second Council of Nicaea: 787 A.D.', or 'Judaísmo e o Vaticano (Judaism and the Vatican)').
     """
-    variants: list[str] = []
-    # Strip trailing year/A.D. suffixes separated by colon, hyphen, en-dash, or em-dash
-    cleaned = re.split(r"\s*[:–—-]\s*\d{3,4}.*$", raw_title)[0].strip()
-    if cleaned:
-        variants.append(cleaned)
+    variants: list[str] = [_strip_dates(raw_title)]
 
     # Split bilingual or author-annotated titles: "Portuguese Title (English Title)"
-    m = re.match(r"^(.+?)\s*\(([^()]{4,})\)\s*$", cleaned)
+    m = re.match(r"^(.+?)\s*\(([^()]{4,})\)\s*$", raw_title)
     if m:
-        variants.append(m.group(1).strip())
-        variants.append(m.group(2).strip())
+        variants.append(_strip_dates(m.group(1)))
+        variants.append(_strip_dates(m.group(2)))
 
     # Split main title before a subtitle colon if substantial
-    if ":" in cleaned:
-        head = cleaned.split(":", 1)[0].strip()
-        if len(head) >= 8:
+    if ":" in raw_title:
+        head = _strip_dates(raw_title.split(":", 1)[0])
+        if len(head) >= 6:
             variants.append(head)
 
     seen: set[str] = set()
     out: list[str] = []
     for v in variants:
         norm = normalize_text(v)
-        if len(norm) >= 6 and norm not in seen:
+        if len(norm) >= 5 and norm not in seen:
             seen.add(norm)
             out.append(norm)
     return out
@@ -349,16 +366,14 @@ def _significant_tokens(norm_text: str) -> set[str]:
 def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]]:
     """
     Match explicit document titles mentioned in either the raw user prompt or the
-    translated English search query using both exact phrase containment and
-    full significant-token overlap (handling hyphenation differences like 'anti-crista' vs 'anticrista').
+    translated English search query using:
+      1. Exact normalized phrase containment.
+      2. Full or >= 80% significant-token overlap (requiring at least 2 content words).
     """
     norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
-    haystack_tokens = set(norm_haystack.split())
-    # Also build a collapsed version without spaces around compound prefixes ("anti crista" -> "anticrista")
-    collapsed_haystack = norm_haystack.replace("anti ", "anti")
-    collapsed_tokens = set(collapsed_haystack.split())
+    haystack_tokens = _significant_tokens(norm_haystack)
 
-    scored: list[tuple[int, str, str]] = []
+    scored: list[tuple[float, str, str]] = []
     seen_files: set[tuple[str, str]] = set()
 
     for item in items:
@@ -366,18 +381,20 @@ def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]
         if key in seen_files:
             continue
 
-        best_score = 0
+        best_score = 0.0
         for norm_title in title_variants(item["title"]):
-            collapsed_title = norm_title.replace("anti ", "anti")
             # 1. Exact phrase match (highest confidence)
-            if f" {norm_title} " in norm_haystack or f" {collapsed_title} " in collapsed_haystack:
-                best_score = max(best_score, len(norm_title) + 100)
+            if f" {norm_title} " in norm_haystack:
+                best_score = max(best_score, float(len(norm_title) + 200))
                 continue
 
-            # 2. All significant words present (requires >= 3 distinct content words to avoid false positives)
-            sig = _significant_tokens(collapsed_title)
-            if len(sig) >= 3 and sig.issubset(collapsed_tokens | haystack_tokens):
-                best_score = max(best_score, len(norm_title))
+            # 2. Token-set overlap for titles with minor word omissions/reordering
+            sig = _significant_tokens(norm_title)
+            if len(sig) >= 2:
+                overlap = len(sig & haystack_tokens)
+                ratio = overlap / len(sig)
+                if overlap >= 2 and ratio >= 0.8:
+                    best_score = max(best_score, ratio * 100.0 + len(norm_title))
 
         if best_score > 0:
             seen_files.add(key)
@@ -387,15 +404,29 @@ def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]
     return [(cat, fname) for _, cat, fname in scored[:3]]
 
 
-def match_authors(texts: list[str]) -> list[str]:
-    """Detect canonical Papal author names referenced in the user query or translated search query."""
+def match_authors(texts: list[str], items: list[dict]) -> list[str]:
+    """Detect canonical Papal author names or book authors (e.g., Henri Delassus, Leon de Poncins)."""
     norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
     hits: list[tuple[int, str]] = []
     seen: set[str] = set()
+
+    # Check canonical Papal aliases first
     for alias, label in sorted(AUTHOR_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
         if f" {alias} " in norm_haystack and label not in seen:
             seen.add(label)
             hits.append((len(alias), label))
+
+    # Also check book/treatise authors present in the corpus metadata
+    for item in items:
+        author = (item.get("author") or "").strip()
+        if not author or author in seen:
+            continue
+        norm_author = normalize_text(author)
+        if len(norm_author) >= 6 and f" {norm_author} " in norm_haystack:
+            seen.add(author)
+            hits.append((len(norm_author), author))
+
+    hits.sort(key=lambda x: x[0], reverse=True)
     return [label for _, label in hits[:2]]
 
 
@@ -436,14 +467,20 @@ def select_hits(
     return picked
 
 
-async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int, items: list[dict]) -> list:
+async def retrieve_hits(
+    vectors: list[list[float]],
+    query_texts: list[str],
+    target_k: int,
+    items: list[dict],
+) -> list:
     """
-    Cascading multi-stage vector retrieval:
+    Cascading bilingual vector retrieval:
       1. Exact/token-matched document filter (up to MAX_PER_FILE_MATCHED chunks from the named work).
-      2. Author-scoped filter when a specific Pope is mentioned.
+      2. Author-scoped filter when a specific Pope or book author is mentioned.
       3. Category-scoped filter when a corpus section (e.g., 'história da Igreja') is named.
-      4. Open corpus-wide semantic search as fallback.
+      4. Open corpus-wide semantic search across both PT and EN query embeddings as fallback.
     """
+    primary_vec = vectors[0]
     matched_docs = match_documents(query_texts, items)
     picked: list = []
     seen_ids: set = set()
@@ -460,20 +497,24 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
             )
             for cat, fname in matched_docs
         ]
-        scoped_raw = (
-            await qdrant.query_points(
+        # Query with each embedding vector (EN and PT) so Portuguese books score accurately
+        scoped_raw = []
+        for vec in vectors:
+            res = await qdrant.query_points(
                 collection_name=QDRANT_COLLECTION,
                 query=vec,
                 query_filter=Filter(should=doc_filters),
                 limit=16,
             )
-        ).points
+            scoped_raw.extend(res.points)
+        scoped_raw.sort(key=lambda p: p.score, reverse=True)
+
         picked.extend(
             select_hits(
                 scoped_raw,
                 target_k,
                 per_file_cap=MAX_PER_FILE_MATCHED,
-                min_score=0.42,
+                min_score=0.35,
                 seen_ids=seen_ids,
                 per_file=per_file,
             )
@@ -481,8 +522,8 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
         if picked:
             return picked
 
-    # Stage 2: Scoped to explicitly named Papal author(s)
-    matched_authors = match_authors(query_texts)
+    # Stage 2: Scoped to explicitly named Papal or treatise author(s)
+    matched_authors = match_authors(query_texts, items)
     if matched_authors:
         author_docs = [
             (item["category"], item["file"])
@@ -499,24 +540,29 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
                 )
                 for cat, fname in author_docs
             ]
-            author_raw = (
-                await qdrant.query_points(
+            author_raw = []
+            for vec in vectors:
+                res = await qdrant.query_points(
                     collection_name=QDRANT_COLLECTION,
                     query=vec,
                     query_filter=Filter(should=author_filters),
                     limit=16,
                 )
-            ).points
+                author_raw.extend(res.points)
+            author_raw.sort(key=lambda p: p.score, reverse=True)
+
             picked.extend(
                 select_hits(
                     author_raw,
                     target_k,
-                    per_file_cap=3,
-                    min_score=0.48,
+                    per_file_cap=4,
+                    min_score=0.40,
                     seen_ids=seen_ids,
                     per_file=per_file,
                 )
             )
+            if picked:
+                return picked
 
     # Stage 3: Scoped to explicitly named corpus category (e.g., 06_historia_da_igreja)
     remaining = target_k - len(picked)
@@ -529,7 +575,7 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
         cat_raw = (
             await qdrant.query_points(
                 collection_name=QDRANT_COLLECTION,
-                query=vec,
+                query=primary_vec,
                 query_filter=Filter(should=cat_filters),
                 limit=16,
             )
@@ -539,7 +585,7 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
                 cat_raw,
                 remaining,
                 per_file_cap=3,
-                min_score=0.48,
+                min_score=0.45,
                 seen_ids=seen_ids,
                 per_file=per_file,
             )
@@ -551,7 +597,7 @@ async def retrieve_hits(vec: list[float], query_texts: list[str], target_k: int,
         open_raw = (
             await qdrant.query_points(
                 collection_name=QDRANT_COLLECTION,
-                query=vec,
+                query=primary_vec,
                 limit=16,
             )
         ).points
@@ -655,8 +701,8 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
     Execute the end-to-end RAG pipeline and stream tokens via Server-Sent Events (SSE):
       1. Load or create the MongoDB chat document.
       2. Contextualize and translate the user's question into an English vector query.
-      3. Embed the query via Ollama and retrieve scoped chunks from Qdrant.
-      4. Persist messages and stream grounded Portuguese tokens back to the client.
+      3. Embed both the English search query and raw Portuguese query via Ollama.
+      4. Retrieve scoped chunks from Qdrant and stream grounded Portuguese tokens.
     """
     now = datetime.now(timezone.utc)
     history: list[dict] = []
@@ -677,18 +723,21 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
 
     async with httpx.AsyncClient(timeout=120.0) as http:
         search_query = await to_search_query(http, body.message, history)
+        embed_inputs = [search_query]
+        if search_query.strip().lower() != body.message.strip().lower():
+            embed_inputs.append(body.message.strip())
+
         emb = await http.post(
             f"{OLLAMA_URL}/api/embed",
-            json={"model": OLLAMA_EMBED_MODEL, "input": [search_query]},
+            json={"model": OLLAMA_EMBED_MODEL, "input": embed_inputs},
         )
         emb.raise_for_status()
-        vec = emb.json()["embeddings"][0]
+        vectors = emb.json()["embeddings"]
 
     items = load_corpus_items()
     meta_by_file = {(item["category"], item["file"]): item for item in items}
     target_k = min(max(body.top_k, 1), MAX_CONTEXT_CHUNKS)
-    # Pass both raw message (for PT titles/categories) and translated query (for EN titles)
-    hits = await retrieve_hits(vec, [body.message, search_query], target_k, items)
+    hits = await retrieve_hits(vectors, [body.message, search_query], target_k, items)
 
     sources = [
         {
@@ -739,7 +788,12 @@ async def chat_stream(body: ChatIn, user: dict = Depends(current_user)) -> Strea
                     "model": OLLAMA_CHAT_MODEL,
                     "messages": messages,
                     "stream": True,
-                    "options": {"temperature": 0.1, "num_ctx": 4096},
+                    "options": {
+                        "temperature": 0.0,
+                        "top_p": 0.85,
+                        "repeat_penalty": 1.2,
+                        "num_ctx": 4096,
+                    },
                 },
             ) as resp:
                 resp.raise_for_status()
