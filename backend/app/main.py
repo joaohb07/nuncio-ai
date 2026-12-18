@@ -115,15 +115,16 @@ CATEGORY_ALIASES = {
     "church history": "06_historia_da_igreja",
 }
 
-# Common Portuguese/English stop words ignored during token-set title/author matching
+# Common Portuguese/English stop words ignored during token-set title matching
 TITLE_STOPWORDS = {
     "o", "a", "os", "as", "um", "uma", "de", "do", "da", "dos", "das", "e", "em", "no", "na",
     "sobre", "livro", "obra", "resumo", "fale", "discorra", "explique", "diz", "que", "qual",
-    "the", "of", "and", "to", "in", "on", "for", "with", "by", "from", "book", "vol", "volume",
-    "part", "chapter", "chapters", "decrees", "general", "ecumenical", "ad", "a", "d",
+    "monsenhor", "padre", "sao", "santo", "santa", "tomo", "vol", "volume", "parte", "livro",
+    "the", "of", "and", "to", "in", "on", "for", "with", "by", "from", "book", "part",
+    "chapter", "chapters", "decrees", "general", "ecumenical", "ad", "d",
 }
 
-# Common English spelling variations across ecclesiastical/patristic sources
+# Common spelling/translation variations across ecclesiastical/patristic sources
 SPELLING_SYNONYMS = {
     "nicea": "nicaea",
     "chalcedonia": "chalcedon",
@@ -135,7 +136,6 @@ SPELLING_SYNONYMS = {
     "florenca": "florence",
     "basileia": "basel",
     "lyon": "lyons",
-    "vienne": "vienne",
     "vaticano": "vatican",
 }
 
@@ -189,7 +189,6 @@ class ChatIn(BaseModel):
 def normalize_text(value: str) -> str:
     """Fold Unicode accents to ASCII, lowercase, collapse compound 'anti-' prefixes, and normalize spellings."""
     folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii").lower()
-    # Collapse hyphenated prefixes like "anti-crista" -> "anticrista" before stripping punctuation
     folded = re.sub(r"\banti[- ]+", "anti", folded)
     cleaned = re.sub(r"[^a-z0-9]+", " ", folded).strip()
     tokens = [SPELLING_SYNONYMS.get(tok, tok) for tok in cleaned.split()]
@@ -324,29 +323,39 @@ def load_corpus_items(refresh: bool = False) -> list[dict]:
 
 def _strip_dates(text: str) -> str:
     """Remove trailing or inline council years/ranges like '1414-18', ': 787 A.D.', or '– 381'."""
-    cleaned = re.sub(r"[:–—-]?\s*\b\d{3,4}(?:\s*[-–—]\s*\d{2,4})?\s*(?:a\.?d\.?)?\b", " ", text, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"[:–—-]?\s*\b\d{3,4}(?:\s*[-–—]\s*\d{2,4})?\s*(?:a\.?d\.?)?\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def title_variants(raw_title: str) -> list[str]:
     """
-    Generate normalized candidate title strings from bilingual, parenthetical,
-    and date-suffixed titles (e.g., 'Council of Constance 1414-18',
-    'Second Council of Nicaea: 787 A.D.', or 'Judaísmo e o Vaticano (Judaism and the Vatican)').
+    Generate normalized candidate title strings from compound, bilingual, parenthetical,
+    and date-suffixed titles (e.g.,
+      'A Conjuração Anticristã — A Conjuração Anticristã - Monsenhor Henri Delassus Tomo I',
+      'Judaísmo e o Vaticano (Judaism and the Vatican)',
+      'Council of Constance 1414-18'
+    ).
     """
-    variants: list[str] = [_strip_dates(raw_title)]
+    base = _strip_dates(raw_title)
+    variants: list[str] = [base]
 
-    # Split bilingual or author-annotated titles: "Portuguese Title (English Title)"
-    m = re.match(r"^(.+?)\s*\(([^()]{4,})\)\s*$", raw_title)
+    # Split bilingual titles: "Portuguese Title (English Title)"
+    m = re.match(r"^(.+?)\s*\(([^()]{4,})\)\s*$", base)
     if m:
-        variants.append(_strip_dates(m.group(1)))
-        variants.append(_strip_dates(m.group(2)))
+        variants.append(m.group(1).strip())
+        variants.append(m.group(2).strip())
 
-    # Split main title before a subtitle colon if substantial
-    if ":" in raw_title:
-        head = _strip_dates(raw_title.split(":", 1)[0])
-        if len(head) >= 6:
-            variants.append(head)
+    # Split multi-part titles separated by em-dash, en-dash, hyphen, or colon
+    # e.g., "A Conjuração Anticristã — A Conjuração Anticristã - Monsenhor Henri Delassus Tomo I"
+    for part in re.split(r"\s*[—–:]\s*|\s+-\s+", base):
+        part = part.strip()
+        if len(part) >= 6:
+            variants.append(part)
 
     seen: set[str] = set()
     out: list[str] = []
@@ -363,14 +372,31 @@ def _significant_tokens(norm_text: str) -> set[str]:
     return {tok for tok in norm_text.split() if len(tok) >= 2 and tok not in TITLE_STOPWORDS}
 
 
+def _augment_query_aliases(texts: list[str]) -> list[str]:
+    """
+    Inject disambiguated English council names when a user asks about an ecumenical council
+    without specifying an ordinal (e.g., 'concílio de niceia' -> 'First Council of Nicaea').
+    """
+    augmented = list(texts)
+    norm_all = " ".join(normalize_text(t) for t in texts if t)
+    if "nicaea" in norm_all and not any(w in norm_all for w in ("second", "segundo", "787")):
+        augmented.append("First Council of Nicaea")
+    if "constantinople" in norm_all and not any(
+        w in norm_all for w in ("second", "segundo", "third", "terceiro", "fourth", "quarto", "553", "680", "869")
+    ):
+        augmented.append("First Council of Constantinople")
+    return augmented
+
+
 def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]]:
     """
     Match explicit document titles mentioned in either the raw user prompt or the
     translated English search query using:
-      1. Exact normalized phrase containment.
-      2. Full or >= 80% significant-token overlap (requiring at least 2 content words).
+      1. Exact normalized phrase containment against any title segment/variant.
+      2. Token-set overlap (>= 75% of a title variant's content words, minimum 2 words).
     """
-    norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
+    search_texts = _augment_query_aliases(texts)
+    norm_haystack = "  ".join(f" {normalize_text(t)} " for t in search_texts if t)
     haystack_tokens = _significant_tokens(norm_haystack)
 
     scored: list[tuple[float, str, str]] = []
@@ -383,7 +409,7 @@ def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]
 
         best_score = 0.0
         for norm_title in title_variants(item["title"]):
-            # 1. Exact phrase match (highest confidence)
+            # 1. Exact phrase match on any segment (e.g., "a conjuracao anticrista" or "judaismo e o vatican")
             if f" {norm_title} " in norm_haystack:
                 best_score = max(best_score, float(len(norm_title) + 200))
                 continue
@@ -393,7 +419,7 @@ def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]
             if len(sig) >= 2:
                 overlap = len(sig & haystack_tokens)
                 ratio = overlap / len(sig)
-                if overlap >= 2 and ratio >= 0.8:
+                if overlap >= 2 and ratio >= 0.75:
                     best_score = max(best_score, ratio * 100.0 + len(norm_title))
 
         if best_score > 0:
@@ -401,22 +427,21 @@ def match_documents(texts: list[str], items: list[dict]) -> list[tuple[str, str]
             scored.append((best_score, item["category"], item["file"]))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [(cat, fname) for _, cat, fname in scored[:3]]
+    # Allow up to 4 files so multi-volume works (e.g., Tomo I, II, III) are all included
+    return [(cat, fname) for _, cat, fname in scored[:4]]
 
 
 def match_authors(texts: list[str], items: list[dict]) -> list[str]:
-    """Detect canonical Papal author names or book authors (e.g., Henri Delassus, Leon de Poncins)."""
+    """Detect canonical Papal author names or book authors referenced in the query."""
     norm_haystack = "  ".join(f" {normalize_text(t)} " for t in texts if t)
     hits: list[tuple[int, str]] = []
     seen: set[str] = set()
 
-    # Check canonical Papal aliases first
     for alias, label in sorted(AUTHOR_ALIASES.items(), key=lambda kv: len(kv[0]), reverse=True):
         if f" {alias} " in norm_haystack and label not in seen:
             seen.add(label)
             hits.append((len(alias), label))
 
-    # Also check book/treatise authors present in the corpus metadata
     for item in items:
         author = (item.get("author") or "").strip()
         if not author or author in seen:
@@ -475,10 +500,10 @@ async def retrieve_hits(
 ) -> list:
     """
     Cascading bilingual vector retrieval:
-      1. Exact/token-matched document filter (up to MAX_PER_FILE_MATCHED chunks from the named work).
-      2. Author-scoped filter when a specific Pope or book author is mentioned.
+      1. Exact/token-matched document filter (across EN and PT query embeddings).
+      2. Author-scoped filter when a specific Pope or treatise author is mentioned.
       3. Category-scoped filter when a corpus section (e.g., 'história da Igreja') is named.
-      4. Open corpus-wide semantic search across both PT and EN query embeddings as fallback.
+      4. Open corpus-wide semantic search as fallback.
     """
     primary_vec = vectors[0]
     matched_docs = match_documents(query_texts, items)
@@ -497,7 +522,6 @@ async def retrieve_hits(
             )
             for cat, fname in matched_docs
         ]
-        # Query with each embedding vector (EN and PT) so Portuguese books score accurately
         scoped_raw = []
         for vec in vectors:
             res = await qdrant.query_points(
@@ -509,11 +533,13 @@ async def retrieve_hits(
             scoped_raw.extend(res.points)
         scoped_raw.sort(key=lambda p: p.score, reverse=True)
 
+        # Balance chunks across multi-volume matched works (e.g., Tomo I, II, III)
+        per_doc_cap = MAX_PER_FILE_MATCHED if len(matched_docs) == 1 else max(2, target_k // len(matched_docs))
         picked.extend(
             select_hits(
                 scoped_raw,
                 target_k,
-                per_file_cap=MAX_PER_FILE_MATCHED,
+                per_file_cap=per_doc_cap,
                 min_score=0.35,
                 seen_ids=seen_ids,
                 per_file=per_file,
